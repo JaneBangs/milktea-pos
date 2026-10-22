@@ -84,6 +84,8 @@ table{width:100%;border-collapse:collapse}td,th{padding:6px;border-bottom:1px so
         <label>POS name<br><input id="hrPos" placeholder="e.g. POS 1" style="width:100%"></label>
       </div>
       <p><small>Enter quantities and prices as <b>positive</b> numbers, exactly as printed on the receipt. For a refund receipt, choose Receipt type "Refund"; the amounts stay positive. Line totals are calculated as quantity × unit price.</small></p>
+      <p><small>Catalog item (optional): pick an item from the list to link the line to your menu. Only an exact pick links it; typed text stays unmatched. Picking fills only empty fields, so text from the printed receipt is kept.</small></p>
+      <datalist id="hrCatList"></datalist>
       <div id="hrLines" style="overflow-x:auto"></div>
       <button id="hrAdd" type="button">+ Add item</button>
       <div class="row big" style="max-width:420px"><span>Sum of line totals</span><span id="hrSum">₱0.00</span></div>
@@ -983,7 +985,13 @@ function rlDraw(name, res) {
 $('rlFile').onchange = async () => { const f = $('rlFile').files[0]; if (!f) return $('rlPrev').innerHTML = ''; rlDraw(f.name, rlCheck(await f.text())); };
 // ---- Historical Receipt Entry: writes ONLY to history_sale_lines (source 'manual'). No live sales, stock, costs, shifts or reports. ----
 let hrRows = [], hrSaving = false;
-const hrBlank = () => ({ item: '', sku: '', category: '', size: '', qty: '', price: '' });
+const hrBlank = () => ({ cat: '', item: '', sku: '', category: '', size: '', qty: '', price: '' });
+// Catalog link (reference only): a line is matched ONLY when the picker text exactly equals one catalog label (labels end in #id, so they are unique)
+const hrLabel = i => [i.name, i.size, i.category, i.sku ? 'SKU ' + i.sku : '', '#' + i.id].filter(Boolean).join(' · ') + (i.active ? '' : ' (hidden)');
+const hrMatch = r => { const v = (r.cat || '').trim(); return v ? allItems.find(i => hrLabel(i) === v) || null : null; };
+const hrCatFill = () => { $('hrCatList').innerHTML = allItems.map(i => `<option value="${esc(hrLabel(i))}"></option>`).join(''); };
+const hrStatus = r => { const m = hrMatch(r); return m ? `<span style="color:#2a8a2a">✓ Catalog #${m.id}${m.active ? '' : ' (hidden item)'}</span>`
+  : (r.cat || '').trim() ? '<span style="color:#c33">No exact catalog match: will be saved as unmatched</span>' : '<span style="color:#777">Unmatched (historical item)</span>'; };
 const hrAmt = v => { v = String(v ?? '').trim(); if (v === '') return null; const n = Number(v); return Number.isFinite(n) ? n : NaN; };   // null = blank, NaN = not a number
 const hrLineTotal = r => { const q = hrAmt(r.qty), p = hrAmt(r.price); return q === null || p === null || Number.isNaN(q) || Number.isNaN(p) ? null : Math.round(q * p * 100) / 100; };
 const hrUsed = rows => rows.map((r, i) => ({ r, n: i + 1 })).filter(x => Object.values(x.r).some(v => String(v).trim() !== ''));   // fully blank rows are ignored
@@ -996,12 +1004,21 @@ function hrSumUp() {
   return s;
 }
 function hrDraw() {
-  $('hrLines').innerHTML = '<table><tr><th>#</th><th>Item *</th><th>SKU</th><th>Category</th><th>Size</th><th>Qty *</th><th>Unit price *</th><th>Line total</th><th></th></tr>' + hrRows.map((r, i) => `<tr><td>${i + 1}</td>`
+  hrCatFill();
+  $('hrLines').innerHTML = (allItems.length ? '' : '<div style="background:#fff4d6;padding:8px;border-radius:8px;margin-bottom:6px">⚠ Catalog not loaded: lines will be saved unmatched.</div>')
+    + '<table><tr><th>#</th><th>Catalog item</th><th>Item *</th><th>SKU</th><th>Category</th><th>Size</th><th>Qty *</th><th>Unit price *</th><th>Line total</th><th></th></tr>' + hrRows.map((r, i) => `<tr><td>${i + 1}</td>`
+    + `<td style="white-space:nowrap"><input data-hrc="${i}" list="hrCatList" value="${esc(r.cat)}" placeholder="Search catalog…" style="width:250px"> <button type="button" data-hrcx="${i}" aria-label="Clear catalog link ${i + 1}">Clear</button><br><small id="hrSt${i}">${hrStatus(r)}</small></td>`
     + ['item', 'sku', 'category', 'size'].map(k => `<td><input data-hr="${i}" data-k="${k}" value="${esc(r[k])}" style="width:${k === 'item' ? 170 : 100}px"></td>`).join('')
     + ['qty', 'price'].map(k => `<td><input data-hr="${i}" data-k="${k}" type="number" min="0" step="any" value="${esc(r[k])}" style="width:90px"></td>`).join('')
     + `<td id="hrLt${i}"></td><td><button type="button" data-hrx="${i}" aria-label="Remove item ${i + 1}">✕</button></td></tr>`).join('') + '</table>';
   $('hrLines').querySelectorAll('[data-hr]').forEach(x => x.oninput = () => { hrRows[x.dataset.hr][x.dataset.k] = x.value; hrSumUp(); });
   $('hrLines').querySelectorAll('[data-hrx]').forEach(x => x.onclick = () => { hrRows.splice(+x.dataset.hrx, 1); if (!hrRows.length) hrRows.push(hrBlank()); hrDraw(); });
+  // picking a catalog item fills ONLY empty fields; text already typed from the printed receipt is never overwritten
+  $('hrLines').querySelectorAll('[data-hrc]').forEach(x => { x.onfocus = hrCatFill; x.oninput = () => { const r = hrRows[x.dataset.hrc], m = (r.cat = x.value, hrMatch(r));
+    if (!m) return $('hrSt' + x.dataset.hrc).innerHTML = hrStatus(r);
+    for (const [k, v] of [['item', m.name], ['sku', m.sku], ['category', m.category], ['size', m.size]]) if (!r[k].trim()) r[k] = v || '';
+    hrDraw(); }; });
+  $('hrLines').querySelectorAll('[data-hrcx]').forEach(x => x.onclick = () => { hrRows[x.dataset.hrcx].cat = ''; hrDraw(); });   // removes the link only; typed text stays
   hrSumUp();
 }
 function hrValidate(h, rows, today) {
@@ -1024,6 +1041,7 @@ function hrValidate(h, rows, today) {
 const hrBuild = (h, used) => used.map(({ r }, i) => ({ source: 'manual', receipt_no: h.no, line_no: i + 1, sale_date: h.date, sale_time: h.time.length === 5 ? h.time + ':00' : h.time,
   receipt_type: h.type, payment_method: h.pay || null, order_type: h.order || null, employee: h.emp || null, pos_name: h.pos || null,
   item_name: r.item.trim(), sku: r.sku.trim() || null, category: r.category.trim() || null, size: r.size.trim() || null,
+  item_id: (hrMatch(r) || {}).id ?? null,   // catalog reference only; the text fields above keep the receipt as printed
   qty: hrAmt(r.qty), unit_price: hrAmt(r.price), line_total: hrLineTotal(r), receipt_total: h.total, amount_tendered: h.tendered, change_given: h.change }));
 const hrWarnings = (h, sum) => { const w = [], tot = h.total ?? sum;
   if (h.total !== null && Math.abs(h.total - sum) > 0.01) w.push(`Receipt total ${P(h.total)} differs from the sum of the line totals ${P(sum)}.`);
@@ -1038,6 +1056,7 @@ $('hrAdd').onclick = () => { hrRows.push(hrBlank()); hrDraw(); };
 $('hrTotal').oninput = hrSumUp;
 $('hrSave').onclick = async () => {
   if (hrSaving) return;
+  hrDraw();   // recalculate catalog-link statuses (and the catalog warning) before validating and confirming
   const box = (bg, t) => `<div style="background:${bg};padding:8px;border-radius:8px">${t}</div>`, msg = t => $('hrMsg').innerHTML = t, bad = t => msg(box('#fde8e8', t));
   const h = { no: $('hrNo').value.trim(), date: $('hrDate').value, time: $('hrTime').value, type: $('hrType').value, pay: $('hrPay').value,
     order: $('hrOrder').value.trim(), emp: $('hrEmp').value.trim(), pos: $('hrPos').value.trim(),
@@ -1050,7 +1069,7 @@ $('hrSave').onclick = async () => {
     let r = await db.from('history_sale_lines').select('id').eq('source', 'manual').eq('receipt_no', h.no).limit(1);
     if (r.error) return bad('Could not check for an existing receipt, so nothing was saved: ' + esc(r.error.message));
     if (r.data.length) return bad(`<b>Duplicate:</b> receipt ${esc(h.no)} was already entered. Nothing was saved, and the existing record was not changed.`);
-    if (!confirm(`Save historical receipt ${h.no} (${h.type === 'refund' ? 'Refund' : 'Sale'}) dated ${h.date} ${h.time.slice(0, 5)}?\n${lines.length} item line${lines.length > 1 ? 's' : ''}, sum of line totals ${P(sum)}.`
+    if (!confirm(`Save historical receipt ${h.no} (${h.type === 'refund' ? 'Refund' : 'Sale'}) dated ${h.date} ${h.time.slice(0, 5)}?\n${lines.length} item line${lines.length > 1 ? 's' : ''}, sum of line totals ${P(sum)}.\n${lines.filter(l => l.item_id).length} matched to the catalog, ${lines.filter(l => !l.item_id).length} unmatched.`
       + (warn.length ? '\n\nPlease check:\n- ' + warn.join('\n- ') : '') + '\n\nSaved receipts cannot be edited or deleted from the app.')) return msg('Not saved.');
     msg('Saving…');
     r = await db.from('history_sale_lines').insert(lines);   // one request: all lines are saved, or none
@@ -1060,6 +1079,7 @@ $('hrSave').onclick = async () => {
   finally { hrSaving = false; $('hrSave').disabled = false; }
 };
 hrRows = [hrBlank()]; hrDraw();
+$('hrLines').closest('details').ontoggle = e => { if (e.target.open) hrDraw(); };   // the catalog loads after this first draw, so redraw when the section is opened
 let catRows = [];
 const allCats = () => [...new Set([...allItems.map(x => x.category), ...catRows])].sort((a, b) => a.localeCompare(b));
 async function loadCats() { const r = await db.from('categories').select('name'); catRows = r.error ? [] : r.data.map(x => x.name); renderItems(); }
