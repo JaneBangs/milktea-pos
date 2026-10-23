@@ -643,13 +643,24 @@ const calc = rows => { const o = { gross: 0, refunds: 0, disc: 0, net: 0, cost: 
   o.profit = o.net - o.cost; return o; };
 async function loadReport() {
   const from = new Date($('from').value + 'T00:00:00'), to = new Date($('to').value + 'T00:00:00'); to.setDate(to.getDate() + 1);
-  const oxCat = {}, pf = new Date(+from - (to - from)), [rows, prev, hr, hpr, ox, oxPrev] = await Promise.all([fetchSales(from, to), fetchSales(pf, from), fetchHist(from, to), fetchHist(pf, from), fetchExp(from, to, oxCat), fetchExp(pf, from)]);
+  const oxCat = {}, pf = new Date(+from - (to - from)), [rows, prev, hr, hpr, ox, oxPrev, rr, rpr] = await Promise.all([fetchSales(from, to), fetchSales(pf, from), fetchHist(from, to), fetchHist(pf, from), fetchExp(from, to, oxCat), fetchExp(pf, from), fetchRcpt(from, to), fetchRcpt(pf, from)]);
   if (!rows || !prev) return;
+  // Loyverse receipts (R1): calculated and kept in last.rc / last.rcPrev only; not added to any total, card, P&L or Health yet
+  // Fix #1: if EITHER period's receipts fail, use neither, so current vs previous is compared on the same basis (the warning explains it)
+  const rcErr = rr.error || rpr.error || null, rc = rcErr ? null : rcalc(rr), rcPrev = rcErr ? null : rcalc(rpr);
   // fetchHist returns { error } when the query fails; the report still shows live sales but is flagged incomplete
   const histErr = hr.error || hpr.error || null, histAll = hr.error ? [] : hr, hprevAll = hpr.error ? [] : hpr;
-  const hist = liveFirst(histAll, rows), hprev = liveFirst(hprevAll, prev);
+  // D2: live POS and Loyverse daily summaries are separate tills, so both count on the same day (no day is dropped for having live sales)
+  const hist = histAll, hprev = hprevAll;
+  // D1: a daily summary is Loyverse's full total for its day; that day's receipts are detail only and are not added again
+  const rcIn = rc && summaryFirst(rc.used, hist), rcPrevIn = rcPrev && summaryFirst(rcPrev.used, hprev);
+  // cur/prv = sales that have a known cost (live + daily history): used for cost, profit, P&L and Health, as before
   const cur = addc(calc(rows), hcalc(hist)), prv = addc(calc(prev), hcalc(hprev));
-  last = { rows, hist, histAll, histErr, from, to, cur, prev: prv, days: Math.round((to - from) / 864e5), pl: { ...plCalc(cur, ox), partial: $('tod').value !== '0-24' }, plPrev: plCalc(prv, oxPrev), opexByCat: oxCat }; last.health = calcHealth(last.pl, last.days); drawReport();
+  // all/allPrev = the same plus Loyverse receipt SALES figures (separate tills, added together); cost and profit are not touched
+  const all = withRc(cur, rc && rcSum(rcIn)), allPrev = withRc(prv, rcPrev && rcSum(rcPrevIn));
+  last = { rows, hist, histAll, histErr, rc, rcPrev, rcErr, rcIn: rcIn || [], all, allPrev, from, to, cur, prev: prv, days: Math.round((to - from) / 864e5), pl: { ...plCalc(cur, ox), partial: $('tod').value !== '0-24' }, plPrev: plCalc(prv, oxPrev), opexByCat: oxCat };
+  // Fix #2: margins and percentages stay on sales with known costs; only the average uses combined net sales (summary days counted once)
+  last.health = { ...calcHealth(last.pl, last.days), avg_daily_sales: last.days > 0 ? last.all.net / last.days : 0 }; drawReport();
 }
 const bkey = (d, g) => g === 'm' ? day(d).slice(0, 7) : g === 'w' ? day(new Date(d.getFullYear(), d.getMonth(), d.getDate() - (d.getDay() + 6) % 7)) : day(d);
 const blab = (k, g) => g === 'm' ? new Date(k + '-01T00:00:00').toLocaleDateString(undefined, { month: 'short', year: 'numeric' })
@@ -670,7 +681,8 @@ function drawPL() {
     + (a.partial ? '<div style="background:#fff4d6;padding:8px;border-radius:8px;margin:6px 0">A time-of-day filter is on, so this P&amp;L is partial: operating expenses are not included and imported history is left out. Choose "All day" for the full picture.</div>' : '')
     + `<div style="overflow-x:auto"><table><tr><th></th><th>${dl(day(last.from), day(end))}</th><th>Previous: ${dl(day(ps), day(pe))}</th><th>Change</th></tr>`
     + row('Net sales', 'net_sales') + row('Less: COGS', 'cogs') + row('Gross profit', 'gross_profit', 1)
-    + row('Less: Operating expenses' + (a.partial ? ' (not included)' : ''), 'operating_expenses') + row('Net profit' + (a.partial ? ' (partial)' : ''), 'net_profit', 1) + '</table></div>';
+    + row('Less: Operating expenses' + (a.partial ? ' (not included)' : ''), 'operating_expenses') + row('Net profit' + (a.partial ? ' (partial)' : ''), 'net_profit', 1) + '</table></div>'
+    + (last.rcIn.length ? `<div style="background:#fff4d6;padding:8px;border-radius:8px;margin:6px 0">Loyverse receipts on days without a daily summary (net sales ${P(last.all.rcNet)}) are not included in this P&amp;L or in Business Health, because their cost is not known. Net sales including them: ${P(last.all.net)}.</div>` : '');
 }
 function drawHealth() {
   const h = (typeof last !== 'undefined' && last && last.health) || {}, pc = v => (Number(v) || 0).toFixed(1) + '%',
@@ -698,37 +710,127 @@ function drawOX() {
     + (rows.length ? rows.map(([k, v]) => `<tr><td>${esc(k)}</td><td>${P(v)}</td></tr>`).join('') : '<tr><td colspan="2"><small>No operating expenses recorded for this period.</small></td></tr>')
     + `<tr style="font-weight:700"><td>Total operating expenses</td><td>${P(total)}</td></tr></table></div>`;
 }
-// Live POS wins: drop imported history days that also have live sales, so no day is counted twice
-const liveFirst = (hs, rows) => { const live = new Set(rows.map(s => day(new Date(s.paid_at)))); return hs.filter(h => !live.has(h.day)); };
-// Source transparency: how much of the period is imported history vs live POS, and days that are in both (display only)
+// ---- Loyverse receipts for reports (R1): read-only fetch + calculation. Sales figures only: no COGS, profit, stock or shifts. ----
+async function fetchRcpt(from, to) {
+  const [h1, h2] = $('tod').value.split('-').map(Number); let rows = [], p = 0;
+  while (true) {
+    const r = await db.from('history_sale_lines').select('id, source, receipt_no, line_no, sale_date, sale_time, receipt_type, item_id, item_name, size, category, qty, line_total, receipt_total')
+      .gte('sale_date', day(from)).lt('sale_date', day(to)).order('id').range(p * 1000, p * 1000 + 999);
+    if (r.error) return { error: r.error };   // never a silent zero: loadReport shows a warning
+    rows = rows.concat(r.data); if (r.data.length < 1000) break; p++;
+  }
+  return rows.filter(l => { const h = +String(l.sale_time).slice(0, 2); return h >= h1 && h < h2; });
+}
+// A receipt = all lines with the same source + receipt_no (the database allows each line_no only once per source + receipt_no,
+// and manual entry blocks a second receipt with the same number). Receipt-level values are read ONCE per receipt.
+function rcReceipts(lines) {
+  const m = new Map();
+  lines.forEach(l => { const k = l.source + '|' + l.receipt_no, t = String(l.sale_time).slice(0, 5); let r = m.get(k);
+    if (!r) m.set(k, r = { source: l.source, no: l.receipt_no, date: l.sale_date, time: t, type: l.receipt_type, lines: [], sum: 0, totals: new Set(), mixed: false });
+    r.lines.push(l); r.sum += +l.line_total; if (l.receipt_total != null) r.totals.add(+l.receipt_total);
+    if (l.sale_date !== r.date || t !== r.time || l.receipt_type !== r.type) r.mixed = true; });
+  return [...m.values()];
+}
+// Across sources, two receipts are the SAME sale only if receipt_no, sale_date and sale_time (to the minute) all match:
+// it is counted once ('loyverse' import preferred over 'manual'). Same number with a different date or time: both counted, and flagged.
+const RC_PREF = { loyverse: 0, manual: 1 }, r2 = v => Math.round(v * 100) / 100;
+function rcalc(lines) {
+  const o = { gross: 0, refunds: 0, disc: 0, net: 0, orders: 0, receipts: 0 }, issues = [], used = [], skipped = [], seen = new Map();
+  rcReceipts(lines).sort((a, b) => (RC_PREF[a.source] ?? 9) - (RC_PREF[b.source] ?? 9) || String(a.source).localeCompare(b.source)).forEach(r => {
+    const same = seen.get(r.no) || [], dup = same.find(k => k.source !== r.source && k.date === r.date && k.time === r.time);
+    if (dup) { skipped.push(r); issues.push(`Receipt ${r.no} (${r.date} ${r.time}) is in both ${dup.source} and ${r.source}: counted once, from ${dup.source}.`
+      + (Math.abs(dup.sum - r.sum) > 0.01 ? ` Their line totals differ (${P(dup.sum)} vs ${P(r.sum)}).` : '')); return; }
+    if (same.length) issues.push(`Receipt number ${r.no} is in ${same.map(k => `${k.source} (${k.date} ${k.time})`).join(', ')} and ${r.source} (${r.date} ${r.time}): different date or time, so both are counted. Check that they are different sales.`);
+    seen.set(r.no, same.concat(r)); used.push(r);
+    if (r.mixed) issues.push(`Receipt ${r.no} (${r.source}) has lines with different dates, times or types; it is counted by its first line.`);
+    // Discount = line total sum − receipt total, only when ONE consistent receipt total exists and it is not more than the lines
+    const S = r.sum, T = [...r.totals]; let d = 0;
+    if (T.length > 1) issues.push(`Receipt ${r.no} (${r.source}) has different receipt totals on its lines (${T.map(P).join(', ')}): no discount calculated.`);
+    else if (T.length === 1 && (T[0] < 0 || T[0] > S + 0.01)) issues.push(`Receipt ${r.no} (${r.source}): receipt total ${P(T[0])} is more than its lines ${P(S)}: no discount calculated.`);
+    else if (T.length === 1 && S - T[0] > 0.01) d = S - T[0];
+    if (r.type === 'refund') { o.refunds += S; o.disc -= d; }   // as in Loyverse: a refunded discount reduces discounts
+    else { o.gross += S; o.disc += d; o.orders++; }
+    r.c = r.type === 'refund' ? { gross: 0, refunds: S, disc: -d, orders: 0 } : { gross: S, refunds: 0, disc: d, orders: 1 };   // this receipt's share, for day/week/month buckets
+    o.receipts++; });
+  for (const k of ['gross', 'refunds', 'disc']) o[k] = r2(o[k]);
+  o.net = r2(o.gross - o.refunds - o.disc);
+  return { ...o, issues, used, skipped };
+}
+// Sum of receipt shares: SALES figures only (never cost or profit)
+const rcSum = rs => { const o = { gross: 0, refunds: 0, disc: 0, orders: 0 }; rs.forEach(r => { for (const k in o) o[k] += r.c[k]; });
+  for (const k of ['gross', 'refunds', 'disc']) o[k] = r2(o[k]); o.net = r2(o.gross - o.refunds - o.disc); return o; };
+// Display totals = cost-bearing totals + receipt sales. cost and profit stay cost-bearing only. rcNet = the receipts' part (null if they failed to load)
+const withRc = (c, s) => s ? { ...c, gross: r2(c.gross + s.gross), refunds: r2(c.refunds + s.refunds), disc: r2(c.disc + s.disc), net: r2(c.net + s.net), orders: c.orders + s.orders, rcNet: s.net } : { ...c, rcNet: null };
+// Source note for receipts: totals, daily summaries left out, and any receipt checks
+function rcNote() {
+  const rc = last.rc, box = t => `<div style="background:#fff4d6;padding:8px;border-radius:8px;margin-bottom:8px">${t}</div>`; if (!rc || (!rc.receipts && !rc.issues.length)) return '';
+  const inSales = last.rcIn, s = rcSum(inSales);
+  // reconciliation: on days that have a daily summary, the summary is used and receipts are detail; compare the two
+  const rec = last.hist.map(h => { const rs = rc.used.filter(r => r.date === h.day); return rs.length ? { day: h.day, n: rs.length, net: rcSum(rs).net, sum: +h.net } : null; }).filter(Boolean).sort((a, b) => a.day < b.day ? -1 : 1);
+  const over = rec.filter(x => x.net > x.sum + 0.01);
+  return `<div style="color:#777;margin-bottom:8px">Loyverse receipts: ${rc.receipts} receipt${rc.receipts === 1 ? '' : 's'}, Net ${P(rc.net)}. `
+    + `Counted in sales: ${inSales.length} (Net ${P(s.net)}, days without a daily summary; not in gross profit, COGS or P&amp;L).`
+    + (rec.length ? `<br>Days with a daily summary (summary used, receipts are detail only): ${rec.map(x => `${x.day}: ${x.n} receipt${x.n === 1 ? '' : 's'} ${P(x.net)} of summary ${P(x.sum)}`).join('; ')}` : '') + '</div>'
+    + (over.length ? box('⚠ Receipts add up to more than the daily summary (possible duplicate entry or a summary imported before the day ended): ' + over.map(x => `${x.day} receipts ${P(x.net)} vs summary ${P(x.sum)}`).join('; ')) : '')
+    + (rc.issues.length ? box('<b>Receipt checks:</b><br>' + rc.issues.map(esc).join('<br>')) : '');
+}
+// Overlap rule (D1): a daily summary (history_days) is Loyverse's full total for its day, so only receipts on days WITHOUT a summary add to sales.
+// (D2: live POS sales and daily summaries are separate tills and are both counted; the old live-wins rule was removed.)
+// Note above Sales by hour (also covers Top items): what the hourly and product views can and cannot include
+function rcDetailNote() {
+  const t = [], part = last.rc ? last.rc.used.filter(r => !last.rcIn.includes(r)) : [];
+  if (last.rcErr) t.push('⚠ Loyverse receipts could not be loaded, so sales by hour and top items may be incomplete.');
+  if (last.hist.length) t.push(`Loyverse daily summaries (${last.hist.length} day${last.hist.length === 1 ? '' : 's'}, net ${P(hcalc(last.hist).net)}) have no times or items, so they are not in sales by hour or top items.`);
+  if (part.length) t.push(`${part.length} receipt${part.length === 1 ? '' : 's'} entered on days that have a daily summary (net ${P(rcSum(part).net)}, partial coverage of those days) are not added here, to avoid counting them twice.`);
+  return t.length ? `<div style="background:#fff4d6;padding:8px;border-radius:8px;margin-bottom:8px">${t.join('<br>')}</div>` : '';
+}
+const summaryFirst = (receipts, hs) => { const d = new Set(hs.map(h => h.day)); return receipts.filter(r => !d.has(r.date)); };
+// Source transparency: imported Loyverse daily summaries vs live POS (both counted: separate tills) (display only)
 function srcNote(rows, hist) {
   if (!hist.length) return '';
-  const used = liveFirst(hist, rows), h = hcalc(used), l = calc(rows), both = hist.filter(x => !used.includes(x)).map(x => x.day).sort();
-  return `<div style="color:#777;margin-bottom:8px">Imported Loyverse history: ${used.length} day${used.length === 1 ? '' : 's'}, Net ${P(h.net)}, COGS ${P(h.cost)}<br>Live POS: Net ${P(l.net)}, COGS ${P(l.cost)}</div>`
-    + (both.length ? `<div style="background:#fff4d6;padding:8px;border-radius:8px;margin-bottom:8px">⚠ These days are in both imported history and live sales. Live POS sales are used and the imported history for these days is left out: ${both.join(', ')}</div>` : '');
+  const h = hcalc(hist), l = calc(rows), live = new Set(rows.map(s => day(new Date(s.paid_at)))), both = hist.filter(x => live.has(x.day)).map(x => x.day).sort();
+  return `<div style="color:#777;margin-bottom:8px">Imported Loyverse daily summaries: ${hist.length} day${hist.length === 1 ? '' : 's'}, Net ${P(h.net)}, COGS ${P(h.cost)}<br>Live POS: Net ${P(l.net)}, COGS ${P(l.cost)}`
+    + (both.length ? `<br>Days with both (separate tills, both counted): ${both.join(', ')}` : '') + '</div>';
 }
 function drawReport() {
   const { rows, hist, from, to, cur, prev, days } = last, g = $('grp').value, ok = rows.filter(s => !s.voided);
   drawPL(); drawHealth(); drawOX();
-  $('stats').innerHTML = Object.keys(MET).map(k => { const d = cur[k] - prev[k], pct = prev[k] ? d / Math.abs(prev[k]) * 100 : null,
+  const A = last.all, B = last.allPrev;   // cards: sales include Loyverse receipts; gross profit does not (A.profit = cur.profit)
+  $('stats').innerHTML = Object.keys(MET).map(k => { const d = A[k] - B[k], pct = B[k] ? d / Math.abs(B[k]) * 100 : null,
     col = k === 'refunds' || k === 'disc' ? '#777' : d >= 0 ? '#2a8a2a' : '#c33';
-    return `<div class="card" data-m="${k}" style="cursor:pointer;${k === met ? 'border-bottom:3px solid #8b5e3c' : ''}"><small>${MET[k]}</small><div class="big">${P(cur[k])}</div>
+    return `<div class="card" data-m="${k}" style="cursor:pointer;${k === met ? 'border-bottom:3px solid #8b5e3c' : ''}"><small>${MET[k]}</small><div class="big">${P(A[k])}</div>
       <small style="color:${col}">${d >= 0 ? '+' : '-'}${P(Math.abs(d))}${pct === null ? '' : ` (${pct >= 0 ? '+' : ''}${pct.toFixed(1)}%)`}</small></div>`; }).join('');
   $('stats').querySelectorAll('[data-m]').forEach(x => x.onclick = () => { met = x.dataset.m; drawReport(); });
-  $('cmp').textContent = `${cur.orders} orders · compared with the previous ${days} day${days > 1 ? 's' : ''} · profit counts only items with a cost`;
-  $('srcBox').innerHTML = (last.histErr ? `<div style="background:#fff4d6;padding:8px;border-radius:8px;margin-bottom:8px">⚠ Imported Loyverse history could not be loaded. Report totals may be incomplete. <small>(${esc(last.histErr.message)})</small></div>` : '') + srcNote(rows, last.histAll);
+  $('cmp').textContent = `${A.orders} orders · compared with the previous ${days} day${days > 1 ? 's' : ''} · profit counts only items with a cost` + (last.rcIn.length ? ' · gross profit excludes Loyverse receipts' : '');
+  $('srcBox').innerHTML = (last.histErr ? `<div style="background:#fff4d6;padding:8px;border-radius:8px;margin-bottom:8px">⚠ Imported Loyverse history could not be loaded. Report totals may be incomplete. <small>(${esc(last.histErr.message)})</small></div>` : '')
+    + (last.rcErr ? `<div style="background:#fff4d6;padding:8px;border-radius:8px;margin-bottom:8px">⚠ Loyverse receipts could not be loaded. Receipt sales are missing from this report (from both this and the previous period, so the comparison stays like for like). <small>(${esc(last.rcErr.message)})</small></div>` : '') + srcNote(rows, last.hist) + rcNote();
   const groups = new Map(); rows.forEach(s => { const k = bkey(new Date(s.paid_at), g); (groups.get(k) || groups.set(k, []).get(k)).push(s); });
   const hg = new Map(); hist.forEach(h => { const k = bkey(new Date(h.day + 'T00:00:00'), g); (hg.get(k) || hg.set(k, []).get(k)).push(h); });
   const keys = new Map(), d = new Date(from); while (d < to) { keys.set(bkey(d, g)); d.setDate(d.getDate() + 1); }
-  const tbl = [...keys.keys()].map(k => ({ k, label: blab(k, g), c: addc(calc(groups.get(k) || []), hcalc(hg.get(k) || [])) }));
-  $('chTitle').textContent = MET[met]; $('chart').innerHTML = chart(tbl.map(r => ({ label: r.label, v: r.c[met] })));
+  const rg = new Map(); last.rcIn.forEach(r => { const k = bkey(new Date(r.date + 'T00:00:00'), g); (rg.get(k) || rg.set(k, []).get(k)).push(r); });
+  const tbl = [...keys.keys()].map(k => ({ k, label: blab(k, g), c: withRc(addc(calc(groups.get(k) || []), hcalc(hg.get(k) || [])), last.rc ? rcSum(rg.get(k) || []) : null) }));
+  const gpNote = last.rcIn.length ? ' (excl. Loyverse receipts)' : '';   // Fix #3: label only; values unchanged
+  $('chTitle').textContent = MET[met] + (met === 'profit' ? gpNote : ''); $('chart').innerHTML = chart(tbl.map(r => ({ label: r.label, v: r.c[met] })));
   const f = v => v.toFixed(2); last.tbl = tbl; drawBW();
-  $('brk').innerHTML = '<table><tr><th>Date</th><th>Gross sales</th><th>Refunds</th><th>Discounts</th><th>Net sales</th><th>Gross profit</th></tr>' + [...tbl].reverse().map(r =>
+  $('brk').innerHTML = '<table><tr><th>Date</th><th>Gross sales</th><th>Refunds</th><th>Discounts</th><th>Net sales</th><th>Gross profit' + gpNote + '</th></tr>' + [...tbl].reverse().map(r =>
     `<tr><td>${r.label}</td><td>${P(r.c.gross)}</td><td>${P(r.c.refunds)}</td><td>${P(r.c.disc)}</td><td>${P(r.c.net)}</td><td>${P(r.c.profit)}</td></tr>`).join('') + '</table>';
-  const top = {}; ok.forEach(s => s.sale_items.forEach(l => { const k = l.item_name + ' ' + (l.size || ''); top[k] = (top[k] || 0) + l.qty; }));
-  $('top').innerHTML = '<table>' + Object.entries(top).sort((a, b) => b[1] - a[1]).map(([k, q]) => `<tr><td>${esc(k)}</td><td>${q}</td></tr>`).join('') + '</table>';
-  const hrs = Array(24).fill(0); ok.forEach(s => hrs[new Date(s.paid_at).getHours()] += +s.total); const mx = Math.max(...hrs, 1);
-  $('hours').innerHTML = hrs.map((v, h) => v ? `<div style="display:flex;gap:6px;align-items:center;margin:2px 0"><span style="width:64px">${h % 12 || 12} ${h < 12 ? 'AM' : 'PM'}</span><div style="background:#8b5e3c;height:14px;width:${v / mx * 55}%"></div><span>${P(v)}</span></div>` : '').join('') || 'No sales.';
+  // Top items: live lines (as before) + Loyverse receipt lines that count in sales (last.rcIn: days without a daily summary).
+  // One product = same name + size (case and spacing ignored). A linked receipt line uses its catalog item's name and size, so typed
+  // variants merge with the live product; unlinked lines keep their recorded name. Refund receipts subtract quantity and sales.
+  const nk = (n, z) => (String(n ?? '') + ' ' + String(z ?? '')).toLowerCase().replace(/\s+/g, ' ').trim();
+  const top = new Map(), addTop = (k, label) => top.get(k) || top.set(k, { label, q: 0, rq: 0, rs: 0, linked: false }).get(k);
+  ok.forEach(s => s.sale_items.forEach(l => { const e = addTop(nk(l.item_name, l.size), l.item_name + ' ' + (l.size || '')); e.q += l.qty; e.linked = true; }));
+  last.rcIn.forEach(r => r.lines.forEach(l => { const sg = r.type === 'refund' ? -1 : 1, it = l.item_id != null ? allItems.find(i => i.id == l.item_id) : null,
+    n = it ? it.name : l.item_name, z = it ? it.size : l.size, e = addTop(nk(n, z), n + ' ' + (z || ''));
+    e.q += sg * l.qty; e.rq += sg * l.qty; e.rs += sg * l.line_total; if (it) e.linked = true; }));   // marked only if NO line of this product is a catalog item
+  const tops = [...top.values()].sort((a, b) => b.q - a.q), anyRc = last.rcIn.length > 0;
+  $('top').innerHTML = '<table>' + (anyRc ? '<tr><th>Item</th><th>Qty</th><th>of which Loyverse receipts</th><th>Loyverse receipt sales</th></tr>' : '') + tops.map(e => anyRc
+    ? `<tr><td>${esc(e.label)}${e.linked ? '' : ' <small style="color:#777">(recorded name, not linked to catalog)</small>'}</td><td>${+e.q.toFixed(3)}</td><td>${+e.rq.toFixed(3)}</td><td>${P(e.rs)}</td></tr>`
+    : `<tr><td>${esc(e.label)}</td><td>${e.q}</td></tr>`).join('') + '</table>';
+  // Sales by hour: live net + net of Loyverse receipts that count in sales, by their sale_time (refunds subtract)
+  const hrs = Array(24).fill(0); ok.forEach(s => hrs[new Date(s.paid_at).getHours()] += +s.total);
+  last.rcIn.forEach(r => { hrs[+r.time.slice(0, 2)] += r.c.gross - r.c.refunds - r.c.disc; }); const mx = Math.max(...hrs, 1);
+  $('hours').innerHTML = rcDetailNote() + (hrs.map((v, h) => Math.abs(v) > 0.004 ? `<div style="display:flex;gap:6px;align-items:center;margin:2px 0"><span style="width:64px">${h % 12 || 12} ${h < 12 ? 'AM' : 'PM'}</span><div style="background:#8b5e3c;height:14px;width:${Math.max(0, v) / mx * 55}%"></div><span>${P(v)}</span></div>` : '').join('') || 'No sales.');
   $('list').innerHTML = '<table>' + rows.map(s => `<tr style="${s.voided ? 'opacity:.4' : ''}"><td>${new Date(s.paid_at).toLocaleString()}</td>
     <td>${P(s.total)}</td><td>${esc(s.payment_type)}</td><td>${s.voided ? 'voided' : `<button data-id="${s.id}">Void</button>`}</td></tr>`).join('') + '</table>';
   $('list').querySelectorAll('button').forEach(b => b.onclick = async () => {
@@ -736,7 +838,7 @@ function drawReport() {
     await db.from('sales').update({ voided: true }).eq('id', b.dataset.id); loadReport(); });
 }
 $('csv').onclick = () => { if (!last) return;
-  const csv = ['Date,Gross sales,Refunds,Discounts,Net sales,Gross profit', ...last.tbl.map(r => [r.k, r.c.gross, r.c.refunds, r.c.disc, r.c.net, r.c.profit].map(v => typeof v === 'number' ? v.toFixed(2) : v).join(','))].join('\n');
+  const csv = ['Date,Gross sales,Refunds,Discounts,Net sales,Gross profit,Loyverse receipts net (in net sales; not in gross profit)', ...last.tbl.map(r => [r.k, r.c.gross, r.c.refunds, r.c.disc, r.c.net, r.c.profit, r.c.rcNet].map(v => typeof v === 'number' ? v.toFixed(2) : v).join(','))].join('\n');
   const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob([csv], { type: 'text/csv' })); a.download = `sales-${$('from').value}-to-${$('to').value}.csv`; a.click(); };
 // Sales detail: one row per sold item, from the sales the Report already loaded (same date range and time-of-day filter)
 const cq = v => /[",\n]/.test(v = v == null ? '' : String(v)) ? '"' + v.replace(/"/g, '""') + '"' : v;
@@ -1005,7 +1107,8 @@ function hrSumUp() {
 }
 function hrDraw() {
   hrCatFill();
-  $('hrLines').innerHTML = '<table><tr><th>#</th><th>Catalog item</th><th>Item *</th><th>SKU</th><th>Category</th><th>Size</th><th>Qty *</th><th>Unit price *</th><th>Line total</th><th></th></tr>' + hrRows.map((r, i) => `<tr><td>${i + 1}</td>`
+  $('hrLines').innerHTML = (allItems.length ? '' : '<div style="background:#fff4d6;padding:8px;border-radius:8px;margin-bottom:6px">⚠ Catalog not loaded: lines will be saved unmatched.</div>')
+    + '<table><tr><th>#</th><th>Catalog item</th><th>Item *</th><th>SKU</th><th>Category</th><th>Size</th><th>Qty *</th><th>Unit price *</th><th>Line total</th><th></th></tr>' + hrRows.map((r, i) => `<tr><td>${i + 1}</td>`
     + `<td style="white-space:nowrap"><input data-hrc="${i}" list="hrCatList" value="${esc(r.cat)}" placeholder="Search catalog…" style="width:250px"> <button type="button" data-hrcx="${i}" aria-label="Clear catalog link ${i + 1}">Clear</button><br><small id="hrSt${i}">${hrStatus(r)}</small></td>`
     + ['item', 'sku', 'category', 'size'].map(k => `<td><input data-hr="${i}" data-k="${k}" value="${esc(r[k])}" style="width:${k === 'item' ? 170 : 100}px"></td>`).join('')
     + ['qty', 'price'].map(k => `<td><input data-hr="${i}" data-k="${k}" type="number" min="0" step="any" value="${esc(r[k])}" style="width:90px"></td>`).join('')
@@ -1055,6 +1158,7 @@ $('hrAdd').onclick = () => { hrRows.push(hrBlank()); hrDraw(); };
 $('hrTotal').oninput = hrSumUp;
 $('hrSave').onclick = async () => {
   if (hrSaving) return;
+  hrDraw();   // recalculate catalog-link statuses (and the catalog warning) before validating and confirming
   const box = (bg, t) => `<div style="background:${bg};padding:8px;border-radius:8px">${t}</div>`, msg = t => $('hrMsg').innerHTML = t, bad = t => msg(box('#fde8e8', t));
   const h = { no: $('hrNo').value.trim(), date: $('hrDate').value, time: $('hrTime').value, type: $('hrType').value, pay: $('hrPay').value,
     order: $('hrOrder').value.trim(), emp: $('hrEmp').value.trim(), pos: $('hrPos').value.trim(),
@@ -1077,6 +1181,7 @@ $('hrSave').onclick = async () => {
   finally { hrSaving = false; $('hrSave').disabled = false; }
 };
 hrRows = [hrBlank()]; hrDraw();
+$('hrLines').closest('details').ontoggle = e => { if (e.target.open) hrDraw(); };   // the catalog loads after this first draw, so redraw when the section is opened
 let catRows = [];
 const allCats = () => [...new Set([...allItems.map(x => x.category), ...catRows])].sort((a, b) => a.localeCompare(b));
 async function loadCats() { const r = await db.from('categories').select('name'); catRows = r.error ? [] : r.data.map(x => x.name); renderItems(); }
