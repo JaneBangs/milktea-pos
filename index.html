@@ -82,6 +82,7 @@ table{width:100%;border-collapse:collapse}td,th{padding:6px;border-bottom:1px so
         <label>Order type<br><input id="hrOrder" placeholder="e.g. Dine in" style="width:100%"></label>
         <label>Employee<br><input id="hrEmp" style="width:100%"></label>
         <label>POS name<br><input id="hrPos" placeholder="e.g. POS 1" style="width:100%"></label>
+        <label>Original receipt no. (refunds only) <span title="Required for a refund: the sale this refund reverses">*</span><br><input id="hrRefOf" placeholder="e.g. 1-1948" style="width:100%"></label>
       </div>
       <p><small>Enter quantities and prices as <b>positive</b> numbers, exactly as printed on the receipt. For a refund receipt, choose Receipt type "Refund"; the amounts stay positive. Line totals are calculated as quantity × unit price.</small></p>
       <p><small>Catalog item (optional): pick an item from the list to link the line to your menu. Only an exact pick links it; typed text stays unmatched. Picking fills only empty fields, so text from the printed receipt is kept.</small></p>
@@ -99,6 +100,7 @@ table{width:100%;border-collapse:collapse}td,th{padding:6px;border-bottom:1px so
       <button class="pri" id="hrSave" type="button">Save historical receipt</button></details>
     <div class="stats" id="stats"></div><div id="cmp" style="color:#777;margin-bottom:8px"></div><div id="srcBox"></div>
     <div id="plBox" class="card" style="border:1px solid #ddd;margin:8px 0"></div>
+    <div id="estBox" class="card" style="border:1px dashed #b08a5a;margin:8px 0" hidden></div>
     <div id="healthBox" class="card" style="border:1px solid #ddd;margin:8px 0"></div>
     <div id="oxBox" class="card" style="border:1px solid #ddd;margin:8px 0"></div>
     <div class="tabs" style="align-items:center"><b id="chTitle" style="flex:1"></b><select id="grp"><option value="d">Days</option><option value="w">Weeks</option><option value="m">Months</option></select></div>
@@ -658,7 +660,8 @@ async function loadReport() {
   const cur = addc(calc(rows), hcalc(hist)), prv = addc(calc(prev), hcalc(hprev));
   // all/allPrev = the same plus Loyverse receipt SALES figures (separate tills, added together); cost and profit are not touched
   const all = withRc(cur, rc && rcSum(rcIn)), allPrev = withRc(prv, rcPrev && rcSum(rcPrevIn));
-  last = { rows, hist, histAll, histErr, rc, rcPrev, rcErr, rcIn: rcIn || [], all, allPrev, from, to, cur, prev: prv, days: Math.round((to - from) / 864e5), pl: { ...plCalc(cur, ox), partial: $('tod').value !== '0-24' }, plPrev: plCalc(prv, oxPrev), opexByCat: oxCat };
+  const estOrig = rcIn ? await rcOrigCheck(rcIn) : null;   // estimate display only: which linked refunds point to a sale on a daily-summary day
+  last = { rows, hist, histAll, histErr, rc, rcPrev, rcErr, rcIn: rcIn || [], estOrig, all, allPrev, from, to, cur, prev: prv, days: Math.round((to - from) / 864e5), pl: { ...plCalc(cur, ox), partial: $('tod').value !== '0-24' }, plPrev: plCalc(prv, oxPrev), opexByCat: oxCat };
   // Fix #2: margins and percentages stay on sales with known costs; only the average uses combined net sales (summary days counted once)
   last.health = { ...calcHealth(last.pl, last.days), avg_daily_sales: last.days > 0 ? last.all.net / last.days : 0 }; drawReport();
 }
@@ -714,7 +717,7 @@ function drawOX() {
 async function fetchRcpt(from, to) {
   const [h1, h2] = $('tod').value.split('-').map(Number); let rows = [], p = 0;
   while (true) {
-    const r = await db.from('history_sale_lines').select('id, source, receipt_no, line_no, sale_date, sale_time, receipt_type, item_id, item_name, size, category, qty, line_total, receipt_total')
+    const r = await db.from('history_sale_lines').select('id, source, receipt_no, line_no, sale_date, sale_time, receipt_type, item_id, item_name, size, category, qty, line_total, receipt_total, est_cogs_status, est_line_cogs, refund_of_receipt_no')
       .gte('sale_date', day(from)).lt('sale_date', day(to)).order('id').range(p * 1000, p * 1000 + 999);
     if (r.error) return { error: r.error };   // never a silent zero: loadReport shows a warning
     rows = rows.concat(r.data); if (r.data.length < 1000) break; p++;
@@ -777,6 +780,48 @@ function rcNote() {
 // Overlap rule (D1): a daily summary (history_days) is Loyverse's full total for its day, so only receipts on days WITHOUT a summary add to sales.
 // (D2: live POS sales and daily summaries are separate tills and are both counted; the old live-wins rule was removed.)
 // Note above Sales by hour (also covers Top items): what the hourly and product views can and cannot include
+// ---- C3: ESTIMATED COGS for Loyverse receipts. Display only, kept apart from official COGS, P&L and Business Health. ----
+// Uses only receipts that count in sales (last.rcIn: duplicates removed, daily-summary days already left out, date/time filters applied).
+// Each line's net = line total minus its share of the receipt discount. Sale lines add, refund lines subtract.
+// A refund reduces estimated COGS only if C2 saved it as 'estimated' (= linked to an original sale that had a saved estimate).
+const EST_LABEL = { not_linked: 'not linked to catalog', no_recipe: 'no recipe', incomplete_recipe: 'incomplete recipe', refund_review: 'estimate unavailable — refund requires review', not_calculated: 'entered before estimates existed',
+  refund_summary_day: 'refund of a sale on a day with a daily summary — estimate not reversed, needs review', refund_unverified: 'original sale or daily-summary status could not be verified because a lookup failed — estimate not reversed, needs review' };
+// Linked refunds: find the ORIGINAL sale's date; if that date has an authoritative daily summary, its cost is already in the summary's
+// actual COGS, so the estimate must not be reversed. Read-only lookups; if they fail, nothing is reversed (flagged instead).
+async function rcOrigCheck(rs) {
+  const refs = [...new Set(rs.filter(r => r.type === 'refund').flatMap(r => r.lines).filter(l => l.est_cogs_status === 'estimated' && l.refund_of_receipt_no).map(l => l.refund_of_receipt_no))];
+  if (!refs.length) return { flag: () => null };
+  const unverified = { flag: l => l.refund_of_receipt_no ? 'refund_unverified' : null };
+  const a = await db.from('history_sale_lines').select('receipt_no, sale_date').in('receipt_no', refs).eq('receipt_type', 'sale'); if (a.error) return unverified;
+  const dates = [...new Set(a.data.map(x => x.sale_date))], b = dates.length ? await db.from('history_days').select('day').in('day', dates) : { data: [] }; if (b.error) return unverified;
+  const sd = new Set(b.data.map(x => x.day)), orig = {}; a.data.forEach(x => (orig[x.receipt_no] = orig[x.receipt_no] || []).push(x.sale_date));
+  return { flag: l => !l.refund_of_receipt_no ? null : !orig[l.refund_of_receipt_no] ? 'refund_unverified' : orig[l.refund_of_receipt_no].some(d => sd.has(d)) ? 'refund_summary_day' : null };
+}
+function estCalc(rs, flag = () => null) {
+  const o = { cogs: 0, sales: 0, salesCov: 0, refunds: 0, refundsCov: 0, lines: 0, estLines: 0, cnt: { not_linked: 0, no_recipe: 0, incomplete_recipe: 0, refund_review: 0, not_calculated: 0, refund_summary_day: 0, refund_unverified: 0 } };
+  rs.forEach(r => { const dd = Math.abs(r.c.disc), isRf = r.type === 'refund';
+    r.lines.forEach(l => { const lt = +l.line_total, amt = lt - (r.sum ? dd * lt / r.sum : 0), fl = isRf && l.est_cogs_status === 'estimated' ? flag(l) : null,
+        est = l.est_cogs_status === 'estimated' && l.est_line_cogs != null && !fl; o.lines++;
+      if (isRf) { o.refunds += amt; if (est) { o.refundsCov += amt; o.cogs -= +l.est_line_cogs; } } else { o.sales += amt; if (est) { o.salesCov += amt; o.cogs += +l.est_line_cogs; } }
+      if (est) o.estLines++; else o.cnt[fl || (l.est_cogs_status in o.cnt ? l.est_cogs_status : 'not_calculated')]++; }); });
+  for (const k of ['cogs', 'sales', 'salesCov', 'refunds', 'refundsCov']) o[k] = r2(o[k]);
+  o.total = r2(o.sales - o.refunds); o.covered = r2(o.salesCov - o.refundsCov);   // net receipt sales, and the net part that has estimates
+  o.profit = r2(o.covered - o.cogs); o.pct = o.sales > 0 ? Math.round(o.salesCov / o.sales * 1000) / 10 : null; return o;   // coverage = sale lines only
+}
+function drawEst() {
+  const b = $('estBox'), rc = last.rc; if (!rc || (!last.rcIn.length && !rc.used.length)) { b.hidden = true; b.innerHTML = ''; return; }
+  const e = estCalc(last.rcIn, last.estOrig ? last.estOrig.flag : undefined), part = rc.used.filter(r => !last.rcIn.includes(r)), card = (t, v) => `<div class="card"><small>${t}</small><div class="big">${v}</div></div>`;
+  const miss = Object.entries(e.cnt).filter(([, n]) => n).map(([k, n]) => `${n} line${n === 1 ? '' : 's'}: ${EST_LABEL[k]}`);
+  b.hidden = false;
+  b.innerHTML = '<b>Estimated — Loyverse receipts (not official figures)</b>'
+    + (last.rcIn.length ? '<div class="stats">' + card('Covered net sales after linked refunds', P(e.covered)) + card('Estimated COGS', P(e.cogs)) + card('Estimated gross profit', P(e.profit))
+      + card('Sales covered by estimates', `${P(e.salesCov)} of ${P(e.sales)}${e.pct === null ? '' : ` (${e.pct.toFixed(1)}%)`}`) + '</div>'
+      + (e.refunds ? `<div>Refunds: ${P(e.refunds)}; estimated cost reversed for ${P(e.refundsCov)}.</div>` : '')   // review counts are listed once, below
+      : '<div>No Loyverse receipts count in sales for this period.</div>')
+    + `<small style="color:#777">Recipe costs at the time each receipt was entered. Estimated gross profit = covered net sales after linked refunds − estimated COGS (estimated lines only). These figures are <b>not</b> included in official COGS, gross profit, P&amp;L or Business Health.</small>`
+    + (miss.length ? `<div style="margin-top:6px">No estimate for ${miss.join(' · ')}.</div>` : '')
+    + (part.length ? `<div style="margin-top:6px;color:#777">${part.length} receipt${part.length === 1 ? '' : 's'} on days with a daily summary ${part.length === 1 ? 'is' : 'are'} left out here too; the summary's actual COGS is used for those days.</div>` : '');
+}
 function rcDetailNote() {
   const t = [], part = last.rc ? last.rc.used.filter(r => !last.rcIn.includes(r)) : [];
   if (last.rcErr) t.push('⚠ Loyverse receipts could not be loaded, so sales by hour and top items may be incomplete.');
@@ -794,7 +839,7 @@ function srcNote(rows, hist) {
 }
 function drawReport() {
   const { rows, hist, from, to, cur, prev, days } = last, g = $('grp').value, ok = rows.filter(s => !s.voided);
-  drawPL(); drawHealth(); drawOX();
+  drawPL(); drawHealth(); drawOX(); drawEst();
   const A = last.all, B = last.allPrev;   // cards: sales include Loyverse receipts; gross profit does not (A.profit = cur.profit)
   $('stats').innerHTML = Object.keys(MET).map(k => { const d = A[k] - B[k], pct = B[k] ? d / Math.abs(B[k]) * 100 : null,
     col = k === 'refunds' || k === 'disc' ? '#777' : d >= 0 ? '#2a8a2a' : '#c33';
@@ -1129,6 +1174,9 @@ function hrValidate(h, rows, today) {
   if (!h.date) e.push('Enter the original sale date.'); else if (h.date > today) e.push('The sale date cannot be in the future.');
   if (!/^([01]\d|2[0-3]):[0-5]\d(:[0-5]\d)?$/.test(h.time || '')) e.push('Enter the original sale time.');
   if (!['sale', 'refund'].includes(h.type)) e.push('Choose Sale or Refund.');
+  if (h.type === 'refund' && !h.refundOf) e.push('Enter the original receipt number that this refund reverses.');
+  if (h.type === 'sale' && h.refundOf) e.push('"Original receipt no." is only for refunds. Clear it, or choose Receipt type "Refund".');
+  if (h.refundOf && h.refundOf === h.no) e.push('A refund cannot reverse its own receipt number.');
   for (const [k, l] of [['total', 'Receipt total'], ['tendered', 'Amount tendered'], ['change', 'Change given']])
     if (Number.isNaN(h[k]) || h[k] < 0) e.push(`${l} must be a number of 0 or more, or left blank.`);
   if (!used.length) e.push('Add at least one item.');
@@ -1141,7 +1189,7 @@ function hrValidate(h, rows, today) {
 }
 // Receipt-level values repeat on every line (schema rule); they are never added up across lines
 const hrBuild = (h, used) => used.map(({ r }, i) => ({ source: 'manual', receipt_no: h.no, line_no: i + 1, sale_date: h.date, sale_time: h.time.length === 5 ? h.time + ':00' : h.time,
-  receipt_type: h.type, payment_method: h.pay || null, order_type: h.order || null, employee: h.emp || null, pos_name: h.pos || null,
+  receipt_type: h.type, refund_of_receipt_no: h.type === 'refund' ? h.refundOf : null, payment_method: h.pay || null, order_type: h.order || null, employee: h.emp || null, pos_name: h.pos || null,
   item_name: r.item.trim(), sku: r.sku.trim() || null, category: r.category.trim() || null, size: r.size.trim() || null,
   item_id: (hrMatch(r) || {}).id ?? null,   // catalog reference only; the text fields above keep the receipt as printed
   qty: hrAmt(r.qty), unit_price: hrAmt(r.price), line_total: hrLineTotal(r), receipt_total: h.total, amount_tendered: h.tendered, change_given: h.change }));
@@ -1150,8 +1198,44 @@ const hrWarnings = (h, sum) => { const w = [], tot = h.total ?? sum;
   if (h.tendered !== null && h.tendered + 0.005 < tot) w.push(`Amount tendered ${P(h.tendered)} is less than the total ${P(tot)}.`);
   if (h.tendered !== null && h.change !== null && Math.abs(h.tendered - tot - h.change) > 0.01) w.push(`Change given ${P(h.change)} is not tendered − total (${P(h.tendered - tot)}).`);
   return w; };
+// ---- C2: ESTIMATED COGS snapshot for a historical line (estimate only; never stock, live sales or official COGS) ----
+const hrR = (v, n = 2) => Math.round(v * 10 ** n) / 10 ** n;
+// Sale line: the CURRENT recipe of the exact linked catalog item (each size is its own item), priced with cupCost (incl. tea conversion)
+function hrEstSale(l, at) {
+  if (l.item_id == null) return { est_cogs_status: 'not_linked' };
+  const rl = recipes[l.item_id] || [];
+  if (!rl.length) return { est_cogs_status: 'no_recipe' };   // no typed items.cogs fallback (decision E1)
+  const parts = rl.map(r => ({ r, g: ings.find(i => i.id == r.ingredient_id) }));
+  if (parts.some(p => !p.g)) return { est_cogs_status: 'incomplete_recipe' };   // a missing/hidden ingredient would understate cupCost
+  const raw = cupCost(rl), unit = hrR(raw), it = allItems.find(i => i.id == l.item_id);
+  return { est_cogs_status: 'estimated', est_unit_cogs: unit, est_line_cogs: hrR(l.qty * unit), est_at: at,
+    est_basis: { method: 'recipe', item_id: l.item_id, item: it ? (it.name + ' ' + (it.size || '')).trim() : null, unrounded_unit_cost: hrR(raw, 4),
+      lines: parts.map(({ r, g }) => ({ ingredient_id: g.id, ingredient: g.name, unit: g.unit, recipe_qty: +r.qty, used_qty: hrR(use(g, +r.qty), 4),
+        brew_g_per_l: g.brew_g_per_l > 0 ? +g.brew_g_per_l : null, pack_size: +g.pack_size, pack_price: +g.pack_price, cost: hrR(use(g, +r.qty) * g.pack_price / g.pack_size, 4) })) } };
+}
+// Refund line (decision E2): reverse the ORIGINAL sale's saved estimate for the same catalog item; anything uncertain -> refund_review, no cost
+// `used` = quantity per catalog item whose cost was ALREADY reversed against this original receipt (earlier estimated refunds,
+// plus earlier lines of this same refund). A refund may only reverse what is left: anything more -> refund_review, no cost.
+function hrEstRefund(l, at, orig, used = {}) {
+  if (l.item_id == null) return { est_cogs_status: 'not_linked' };
+  let c = orig.filter(o => o.item_id == l.item_id && o.est_cogs_status === 'estimated');
+  const src = c.map(o => o.source).sort((a, b) => (RC_PREF[a] ?? 9) - (RC_PREF[b] ?? 9))[0]; c = c.filter(o => o.source === src);   // one copy if a receipt exists in two sources
+  const units = [...new Set(c.map(o => +o.est_unit_cogs))], sold = c.reduce((t, o) => t + +o.qty, 0), done = used[l.item_id] || 0;
+  // refund_review with a SPECIFIC reason (_why is display-only and is removed before saving); same decisions as before
+  const review = why => ({ est_cogs_status: 'refund_review', _why: why }), q = v => +(+v).toFixed(3);
+  if (!orig.length) return review('original sale not found');
+  if (!orig.some(o => o.item_id == l.item_id)) return review('this item is not on the original sale');
+  if (!c.length) return review('original sale found, but it has no reliable saved cost estimate for this item');
+  if (units.length !== 1) return review('original sale found, but this item has more than one saved cost, so no reliable estimate');
+  if (l.qty > sold - done + 1e-9) return review(`refund quantity ${q(l.qty)} exceeds the quantity still refundable (${q(Math.max(0, sold - done))} left of ${q(sold)} sold)`);
+  used[l.item_id] = done + l.qty;
+  const o = c.sort((a, b) => a.line_no - b.line_no)[0];
+  return { est_cogs_status: 'estimated', est_unit_cogs: units[0], est_line_cogs: hrR(l.qty * units[0]), est_at: at,
+    est_basis: { method: 'refund_of_original', item_id: l.item_id, original_receipt_no: o.receipt_no, original_source: o.source, original_line_no: o.line_no, original_unit_cogs: units[0],
+      original_qty: sold, qty_already_reversed: done } };
+}
 function hrReset() {
-  ['hrNo', 'hrDate', 'hrTime', 'hrOrder', 'hrEmp', 'hrPos', 'hrTotal', 'hrTendered', 'hrChange'].forEach(id => $(id).value = '');
+  ['hrNo', 'hrDate', 'hrTime', 'hrOrder', 'hrEmp', 'hrPos', 'hrRefOf', 'hrTotal', 'hrTendered', 'hrChange'].forEach(id => $(id).value = '');
   $('hrType').value = 'sale'; $('hrPay').value = ''; hrRows = [hrBlank()]; hrDraw();
 }
 $('hrAdd').onclick = () => { hrRows.push(hrBlank()); hrDraw(); };
@@ -1161,7 +1245,7 @@ $('hrSave').onclick = async () => {
   hrDraw();   // recalculate catalog-link statuses (and the catalog warning) before validating and confirming
   const box = (bg, t) => `<div style="background:${bg};padding:8px;border-radius:8px">${t}</div>`, msg = t => $('hrMsg').innerHTML = t, bad = t => msg(box('#fde8e8', t));
   const h = { no: $('hrNo').value.trim(), date: $('hrDate').value, time: $('hrTime').value, type: $('hrType').value, pay: $('hrPay').value,
-    order: $('hrOrder').value.trim(), emp: $('hrEmp').value.trim(), pos: $('hrPos').value.trim(),
+    order: $('hrOrder').value.trim(), emp: $('hrEmp').value.trim(), pos: $('hrPos').value.trim(), refundOf: $('hrRefOf').value.trim(),
     total: hrAmt($('hrTotal').value), tendered: hrAmt($('hrTendered').value), change: hrAmt($('hrChange').value) };
   const v = hrValidate(h, hrRows, day(new Date()));
   if (v.errors.length) return bad('<b>Not saved. Please fix:</b><br>' + v.errors.map(esc).join('<br>'));
@@ -1171,12 +1255,31 @@ $('hrSave').onclick = async () => {
     let r = await db.from('history_sale_lines').select('id').eq('source', 'manual').eq('receipt_no', h.no).limit(1);
     if (r.error) return bad('Could not check for an existing receipt, so nothing was saved: ' + esc(r.error.message));
     if (r.data.length) return bad(`<b>Duplicate:</b> receipt ${esc(h.no)} was already entered. Nothing was saved, and the existing record was not changed.`);
-    if (!confirm(`Save historical receipt ${h.no} (${h.type === 'refund' ? 'Refund' : 'Sale'}) dated ${h.date} ${h.time.slice(0, 5)}?\n${lines.length} item line${lines.length > 1 ? 's' : ''}, sum of line totals ${P(sum)}.\n${lines.filter(l => l.item_id).length} matched to the catalog, ${lines.filter(l => !l.item_id).length} unmatched.`
+    // C2: estimated COGS snapshot. Reload recipes/ingredients now (prices in effect at entry); a load failure blocks the save
+    msg('Calculating estimated costs…'); await loadInv();
+    if (!invOk) return bad('Not saved: recipes and ingredient prices could not be loaded, so estimated costs cannot be calculated. Nothing was saved.');
+    let orig = [];
+    if (h.type === 'refund') { r = await db.from('history_sale_lines').select('source, receipt_no, line_no, item_id, qty, est_cogs_status, est_unit_cogs').eq('receipt_no', h.refundOf).eq('receipt_type', 'sale');
+      if (r.error) return bad('The original sale could not be verified because a lookup failed, so nothing was saved: ' + esc(r.error.message)); orig = r.data; }
+    // earlier refunds of the same original receipt: quantity whose estimated cost was already reversed, per item (read-only)
+    const used = {};
+    if (h.type === 'refund') { r = await db.from('history_sale_lines').select('item_id, qty, est_cogs_status').eq('refund_of_receipt_no', h.refundOf).eq('receipt_type', 'refund');
+      if (r.error) return bad('Earlier refunds of the original sale could not be verified because a lookup failed, so nothing was saved: ' + esc(r.error.message));
+      r.data.filter(p => p.est_cogs_status === 'estimated' && p.item_id != null).forEach(p => { used[p.item_id] = (used[p.item_id] || 0) + +p.qty; }); }
+    const at = new Date().toISOString();
+    const why = {};   // display-only review reasons per line (never sent to the database)
+    lines.forEach(l => { const est = h.type === 'refund' ? hrEstRefund(l, at, orig, used) : hrEstSale(l, at); if (est._why) why[l.line_no] = est._why; delete est._why; Object.assign(l, est); });
+    const estL = lines.filter(l => l.est_cogs_status === 'estimated'), estSum = hrR(estL.reduce((t, l) => t + l.est_line_cogs, 0));
+    const notEst = lines.filter(l => l.est_cogs_status !== 'estimated').map(l => `line ${l.line_no}: ${{ not_linked: 'not linked to catalog', no_recipe: 'no recipe', incomplete_recipe: 'recipe has a missing/hidden ingredient', refund_review: `estimate unavailable — refund requires review (${why[l.line_no] || 'reason unknown'})` }[l.est_cogs_status]}`);
+    // C3 wording: with no estimated line, say "not available" instead of showing a ₱0.00 estimate
+    const estText = estL.length ? `${P(estSum)} for ${estL.length} of ${lines.length} line${lines.length > 1 ? 's' : ''}` : 'not available for any line';
+    if (!confirm(`Save historical receipt ${h.no} (${h.type === 'refund' ? 'Refund of ' + h.refundOf : 'Sale'}) dated ${h.date} ${h.time.slice(0, 5)}?\n${lines.length} item line${lines.length > 1 ? 's' : ''}, sum of line totals ${P(sum)}.\n${lines.filter(l => l.item_id).length} matched to the catalog, ${lines.filter(l => !l.item_id).length} unmatched.`
+      + `\n\nESTIMATED cost (recipe prices now; not official COGS): ${estText}.` + (notEst.length ? '\nNo estimate for ' + notEst.join('; ') + '.' : '')
       + (warn.length ? '\n\nPlease check:\n- ' + warn.join('\n- ') : '') + '\n\nSaved receipts cannot be edited or deleted from the app.')) return msg('Not saved.');
     msg('Saving…');
     r = await db.from('history_sale_lines').insert(lines);   // one request: all lines are saved, or none
     if (r.error) return bad(r.error.code === '23505' ? `<b>Duplicate:</b> receipt ${esc(h.no)} already exists. Nothing was saved.` : 'Save failed; nothing was saved: ' + esc(r.error.message));
-    hrReset(); msg(box('#e6f4e6', `✓ Historical receipt ${esc(h.no)} saved (${lines.length} line${lines.length > 1 ? 's' : ''}, ${P(sum)}). It is stored separately and is not shown in the current reports.`));
+    hrReset(); msg(box('#e6f4e6', `✓ Historical receipt ${esc(h.no)} saved (${lines.length} line${lines.length > 1 ? 's' : ''}, ${P(sum)}; estimated cost ${estText}). Estimates are stored with the receipt and are not part of official COGS or P&amp;L.`));
   } catch (e) { bad('Save failed; nothing was saved: ' + esc(e.message || e)); }
   finally { hrSaving = false; $('hrSave').disabled = false; }
 };
