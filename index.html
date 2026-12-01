@@ -717,7 +717,7 @@ function drawOX() {
 async function fetchRcpt(from, to) {
   const [h1, h2] = $('tod').value.split('-').map(Number); let rows = [], p = 0;
   while (true) {
-    const r = await db.from('history_sale_lines').select('id, source, receipt_no, line_no, sale_date, sale_time, receipt_type, item_id, item_name, size, category, qty, line_total, receipt_total, est_cogs_status, est_line_cogs, refund_of_receipt_no')
+    const r = await db.from('history_sale_lines').select('id, source, receipt_no, line_no, sale_date, sale_time, receipt_type, item_id, item_name, size, category, qty, line_total, receipt_total, est_cogs_status, est_line_cogs, refund_of_receipt_no, payment_method')
       .gte('sale_date', day(from)).lt('sale_date', day(to)).order('id').range(p * 1000, p * 1000 + 999);
     if (r.error) return { error: r.error };   // never a silent zero: loadReport shows a warning
     rows = rows.concat(r.data); if (r.data.length < 1000) break; p++;
@@ -887,13 +887,20 @@ function drawReport() {
 $('csv').onclick = () => { if (!last) return;
   const csv = ['Date,Gross sales,Refunds,Discounts,Net sales,Gross profit,Loyverse receipts net (included; cost estimated)', ...last.tbl.map(r => [r.k, r.c.gross, r.c.refunds, r.c.disc, r.c.net, r.c.profit, r.c.rcNet].map(v => typeof v === 'number' ? v.toFixed(2) : v).join(','))].join('\n');
   const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob([csv], { type: 'text/csv' })); a.download = `sales-${$('from').value}-to-${$('to').value}.csv`; a.click(); };
-// Sales detail: one row per sold item, from the sales the Report already loaded (same date range and time-of-day filter)
+// Sales detail: one row per sold item, from the sales the Report already loaded (same date range and time-of-day filter).
+// C5: live POS sales + the historical receipts that count in the Report's sales (last.rcIn), merged and sorted by date/time.
+// Receipt rows: Sale ID = receipt no.; refunds are negative; discount = the Report's receipt discount; Source column tells them apart.
 const cq = v => /[",\n]/.test(v = v == null ? '' : String(v)) ? '"' + v.replace(/"/g, '""') + '"' : v;
-const detailCSV = rows => ['Sale ID,Paid Date/Time,Item,Size,Quantity,Unit Price,Line Total,Sale Subtotal,Discount,Sale Total,Payment Method,Payment Reference,Voided',
-  ...rows.flatMap(s => { const d = new Date(s.paid_at), sale = [s.id, day(d) + ' ' + d.toTimeString().slice(0, 5)], tail = [(+s.subtotal).toFixed(2), (+s.discount).toFixed(2), (+s.total).toFixed(2), payLabel(s.payment_type), s.payment_ref || '', s.voided ? 'Yes' : 'No'];
-    return (s.sale_items.length ? s.sale_items : [null]).map(l => [...sale, ...(l ? [l.item_name, l.size || '', +l.qty, (+l.unit_price).toFixed(2), (l.qty * l.unit_price).toFixed(2)] : ['', '', '', '', '']), ...tail].map(cq).join(',')); })].join('\n');
+const detailCSV = (rows, rc = []) => { const out = [], f2 = v => (+v).toFixed(2);
+  rows.forEach(s => { const d = new Date(s.paid_at), when = day(d) + ' ' + d.toTimeString().slice(0, 5), tail = [f2(s.subtotal), f2(s.discount), f2(s.total), payLabel(s.payment_type), s.payment_ref || '', s.voided ? 'Yes' : 'No', 'POS'];
+    (s.sale_items.length ? s.sale_items : [null]).forEach(l => out.push([when, [s.id, when, ...(l ? [l.item_name, l.size || '', +l.qty, f2(l.unit_price), f2(l.qty * l.unit_price)] : ['', '', '', '', '']), ...tail]])); });
+  rc.forEach(r => { const g = r.type === 'refund' ? -1 : 1, when = r.date + ' ' + r.time, sub = g * r.sum, l0 = r.lines[0] || {},
+      tail = [f2(sub), f2(r.c.disc), f2(sub - r.c.disc), l0.payment_method || '', '', r.type === 'refund' ? 'Refund' + (l0.refund_of_receipt_no ? ' of ' + l0.refund_of_receipt_no : '') : 'No', 'Historical receipt'];
+    r.lines.forEach(l => out.push([when, [r.no, when, l.item_name, l.size || '', g * l.qty, +l.qty ? f2(l.line_total / l.qty) : '', f2(g * l.line_total), ...tail]])); });
+  return ['Sale ID,Paid Date/Time,Item,Size,Quantity,Unit Price,Line Total,Sale Subtotal,Discount,Sale Total,Payment Method,Payment Reference,Voided,Source',
+    ...out.sort((a, b) => a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0).map(o => o[1].map(cq).join(','))].join('\n'); };
 $('csvD').onclick = () => { if (!last) return;
-  const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob(['﻿' + detailCSV(last.rows)], { type: 'text/csv' })); a.download = `sales-detail-${$('from').value}-to-${$('to').value}.csv`; a.click(); };
+  const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob(['﻿' + detailCSV(last.rows, last.rcIn)], { type: 'text/csv' })); a.download = `sales-detail-${$('from').value}-to-${$('to').value}.csv`; a.click(); };
 // Expense detail: every recorded expense in the Report's date range (all categories), one row each
 const expCSV = rows => ['Expense ID,Date,Category,Expense Name,Amount,Payment Method,Vendor,Reference No.,Notes',
   ...rows.map(e => [e.id, e.expense_date, e.category, e.name, (+e.amount).toFixed(2), e.payment_method, e.vendor, e.reference_no, e.notes].map(cq).join(','))].join('\n');
