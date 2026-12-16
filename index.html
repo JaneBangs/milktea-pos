@@ -47,7 +47,7 @@ table{width:100%;border-collapse:collapse}td,th{padding:6px;border-bottom:1px so
   <button class="pri" id="loginBtn">Log in</button><div id="loginErr" style="color:#b00"></div>
 </div>
 <div id="app" hidden>
-  <header><button id="menu">☰</button><b style="flex:1">Milktea POS</b></header>
+  <header><button id="menu">☰</button><b style="flex:1">Milktea POS</b><span id="netBadge" hidden style="padding:6px 10px;border-radius:8px;cursor:pointer;font-size:.9em;background:#fff4d6"></span></header>
   <div id="scrim" hidden></div><div id="picker" hidden></div>
   <nav id="drawer"><button id="tSell">Sell</button><button id="tOrders">Orders</button><button id="tRcpt">Receipts</button><button id="tShift">Shift</button><button id="tExp">Expenses</button><button id="tRep">Report</button><button id="tItems">Items</button><button id="tInv">Inventory</button><button id="logout">Log out</button></nav>
   <div id="sell" class="wrap">
@@ -181,17 +181,83 @@ const day = d => d.toLocaleDateString('en-CA');
 let items = [], cat = 'All', cart = {}, custom = {}, cur = null, openOrders = [];
 const pr = i => custom[i.id] ?? i.price;
 
+// ---- C7: offline sales. The menu, discounts and recipes are kept on this phone. PAID sales made without internet wait
+// in a queue on this phone and are sent once online through sync_offline_sale (update 20): one sale + items + stock in
+// one step, and a sale's client_id tag makes a retry return the saved sale instead of creating a second one. ----
+const LS = 'llpos_' + SUPABASE_URL.split('//')[1].split('.')[0] + '_';
+const lsGet = (k, d) => { try { const v = localStorage.getItem(LS + k); return v == null ? d : JSON.parse(v); } catch (e) { return d; } };
+const lsSet = (k, v) => { try { localStorage.setItem(LS + k, JSON.stringify(v)); return true; } catch (e) { return false; } };
+const isOffline = () => !navigator.onLine;
+const netErr = e => !navigator.onLine || /fetch|network|load failed/i.test(String(e && (e.message || e)));
+const newId = () => crypto.randomUUID ? crypto.randomUUID() : 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, c => { const r = Math.random() * 16 | 0; return (c === 'x' ? r : r & 3 | 8).toString(16); });
+const hasSavedLogin = () => { try { return Object.keys(localStorage).some(k => /^sb-.+-auth-token$/.test(k)); } catch (e) { return false; } };
+let queue = lsGet('queue', []), syncing = false;
+const saveQueue = () => { if (!lsSet('queue', queue)) alert('⚠ This phone could not store the offline sales list. Free up storage space and do not clear the app\'s data.'); };
+const sCount = n => n + ' sale' + (n === 1 ? '' : 's');
+function netBadge() {
+  const b = $('netBadge'), n = queue.length, bad = queue.filter(q => q.error).length;
+  b.hidden = !isOffline() && !n;
+  b.textContent = isOffline() ? 'Offline' + (n ? ' · ' + sCount(n) + ' waiting' : '') : bad ? `⚠ ${sCount(bad)} could not sync` : syncing ? `Syncing ${sCount(n)}…` : `${sCount(n)} waiting to sync`;
+  b.style.background = bad && !isOffline() ? '#fde8e8' : '#fff4d6';
+}
+async function syncQueue() {
+  netBadge(); if (syncing || !queue.length || isOffline()) return;
+  syncing = true; netBadge(); let sent = 0;
+  try {
+    const { data: { session } } = await db.auth.getSession();
+    if (!session) { queue.forEach(q => q.error = 'Not logged in. Log out and log in again to send it.'); saveQueue(); return; }
+    for (const q of [...queue]) {
+      delete q.error;
+      const { error } = await db.rpc('sync_offline_sale', { p: q.sale });
+      if (error) { if (netErr(error)) break; q.error = error.message; saveQueue(); continue; }   // connection lost: retry later
+      queue = queue.filter(x => x.sale.client_id !== q.sale.client_id); saveQueue(); sent++;
+    }
+  } finally { syncing = false; netBadge(); if (sent) loadInv(); }
+}
+const cacheShift = () => isOffline() || db.from('shifts').select('id').is('closed_at', null).limit(1).then(s => { if (!s.error) lsSet('shiftOpen', s.data.length > 0); });
+// A paid sale without internet: saved on this phone with the recipes, prices and costs it was rung up with
+function offlineCharge(cid) {
+  if (cur) return alert('This unpaid order can only be paid when you are online.');
+  if (!Object.keys(cart).length) return alert('The order is empty.');
+  if (!lsGet('shiftOpen', false)) return alert('No shift was open the last time the app was online. Connect to the internet and open a shift (☰ → Shift) before charging.');
+  if (!ings.length) return alert('Not saved: the recipes are not stored on this phone yet, so stock cannot be calculated. Open the app once with internet first.');
+  const t = totals(), cash = +$('cash').value || 0, pay = $('pay').value, cashPay = pay === 'cash';
+  if (cashPay && cash < t.total) return alert('Cash received is less than the total.');
+  const now = new Date().toISOString(), lines = Object.entries(cart).map(([iid, q]) => { const i = items.find(x => x.id == iid);
+    return { item_id: i.id, item_name: i.name, size: i.size, qty: q, unit_price: pr(i), unit_cogs: i.cogs }; });
+  const sale = { client_id: cid || newId(), created_at: now, paid_at: now, subtotal: t.sub, discount: t.disc, total: t.total,
+    dining_option: $('dine').value, customer_name: $('cname').value.trim() || null, payment_type: pay,
+    payment_ref: cashPay ? null : $('payRef').value.trim() || null, cash_received: cashPay ? cash : null, change_given: cashPay ? cash - t.total : null,
+    lines, moves: Object.entries(usage(lines)).map(([id, q]) => ({ ingredient_id: +id, delta: -q })) };
+  queue.push({ sale }); saveQueue(); netBadge();
+  alert('Saved on this phone (no internet). It will be sent automatically when you are back online.\nChange: ' + P(cashPay ? cash - t.total : 0));
+  $('clear').onclick(); syncQueue();
+}
+$('netBadge').onclick = () => { const bad = queue.filter(q => q.error);
+  if (bad.length) alert('These sales are still saved on this phone and will be tried again:\n' + bad.map(q => `${new Date(q.sale.created_at).toLocaleString()} · ${P(q.sale.total)}: ${q.error}`).join('\n'));
+  else if (isOffline()) alert(`No internet. ${queue.length ? sCount(queue.length) + ' saved on this phone will be sent automatically when you are back online.' : 'You can still take paid sales; they are sent when you are back online.'}`);
+  syncQueue(); };
+addEventListener('online', () => { netBadge(); if (!$('app').hidden) { syncQueue(); loadItems(); loadInv(); loadDiscounts(); cacheShift(); } });
+addEventListener('offline', netBadge);
+setInterval(() => { if (!$('app').hidden) syncQueue(); }, 60000);
+
 (async () => {
   const { data: { session } } = await db.auth.getSession();
-  session ? start() : ($('login').hidden = false);
+  // Offline: keep using the login saved on this phone (sales wait until it can be refreshed online)
+  session || (isOffline() && hasSavedLogin() && lsGet('items', null)) ? start() : ($('login').hidden = false);
 })();
 $('loginBtn').onclick = async () => {
   const { error } = await db.auth.signInWithPassword({ email: $('email').value, password: $('pass').value });
   error ? $('loginErr').textContent = error.message : start();
 };
-$('logout').onclick = async () => { await db.auth.signOut(); location.reload(); };
+$('logout').onclick = async () => {
+  if (queue.length && !confirm(`${sCount(queue.length)} made offline ${queue.length === 1 ? 'is' : 'are'} not sent yet. ${queue.length === 1 ? 'It stays' : 'They stay'} on this phone and ${queue.length === 1 ? 'is' : 'are'} sent after you log in again. Log out anyway?`)) return;
+  await db.auth.signOut(); location.reload(); };
+// Offline: only the Sell screen works (the other screens need live data)
+$('drawer').addEventListener('click', e => { const b = e.target.closest('button');
+  if (b && isOffline() && !['tSell', 'logout'].includes(b.id)) { e.stopPropagation(); alert('This screen needs internet. While offline you can take paid sales on the Sell screen; they are sent automatically when you are back online.'); } }, true);
 const show = v => ['sell', 'report', 'items', 'orders', 'inv', 'receipts', 'shift', 'expenses'].forEach(x => $(x).hidden = x !== v);
-$('tSell').onclick = () => show('sell');
+$('tSell').onclick = () => { show('sell'); cacheShift(); };
 $('tInv').onclick = () => { show('inv'); loadInv(); };
 $('tRcpt').onclick = () => { show('receipts'); loadReceipts(); };
 $('tShift').onclick = () => { show('shift'); loadShift(); };
@@ -202,12 +268,14 @@ $('tOrders').onclick = () => { show('orders'); loadOrders(); };
 async function start() {
   $('login').hidden = true; $('app').hidden = false;
   await loadItems(); setRange(new Date(), new Date()); loadInv(); loadDiscounts();
+  cacheShift(); syncQueue();
 }
 let allItems = [], editId = null;
 const esc = t => String(t ?? '').replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
 async function loadItems() {
-  const { data, error } = await db.from('items').select('*').order('id');
-  if (error) return alert(error.message);
+  let { data, error } = isOffline() ? { error: { message: 'offline' } } : await db.from('items').select('*').order('id');
+  if (error) { const c = netErr(error) && lsGet('items', null); if (!c) return alert(error.message); data = c; }   // offline: the menu saved on this phone
+  else lsSet('items', data);
   allItems = data; items = data.filter(i => i.active);
   if (cat !== 'All' && !items.some(i => i.category === cat)) cat = 'All';
   Object.keys(cart).forEach(id => { if (!items.find(i => i.id == id)) delete cart[id]; });
@@ -326,13 +394,17 @@ function wireEdit(table, fs) {
   };
 }
 async function loadInv() {
-  const [a, b, c, d, e] = await Promise.all([db.from('ingredients').select('*').eq('active', true).order('category').order('name'),
+  const [a, b, c, d, e] = isOffline() ? Array(5).fill({ error: { message: 'offline' } }) : await Promise.all([db.from('ingredients').select('*').eq('active', true).order('category').order('name'),
     db.from('suppliers').select('*').order('name'), db.from('ingredient_stock').select('*'), db.from('recipe_lines').select('*'), db.from('purchases').select('*, purchase_lines(*)').in('status', ['ordered', 'received']).order('id')]);
   const err = a.error || b.error || c.error || d.error || e.error;
   if (err) { invOk = false; console.warn(err.message); $('invBody').innerHTML = '';
+    // Offline: offline sales use the recipes saved on this phone (invOk stays false, so inventory screens stay paused)
+    const c = netErr(err) && lsGet('inv', null);
+    if (c) { ings = c.ings; recipes = {}; c.recipes.forEach(r => (recipes[r.item_id] = recipes[r.item_id] || []).push(r)); $('lowBanner').innerHTML = ''; return; }
     $('lowBanner').innerHTML = `<div style="background:#fde8e8;padding:8px;border-radius:8px;margin-bottom:8px"><b>⚠ Inventory and recipes could not be loaded:</b> ${esc(err.message)}<br>Sales, recipe costs and stock changes are paused until this loads. Check your connection and reload the page.</div>`;
     return alert('Inventory and recipes could not be loaded: ' + err.message + '\nSales and stock changes are paused until this loads.'); }
   invOk = true; ings = a.data; sups = b.data; stockMap = {}; recipes = {}; d.data.forEach(r => (recipes[r.item_id] = recipes[r.item_id] || []).push(r));
+  lsSet('inv', { ings: a.data, recipes: d.data });
   pos = e.data.filter(p => p.status === 'ordered'); rcv = e.data.filter(p => p.status === 'received').reverse(); incoming = {}; pos.forEach(p => p.purchase_lines.forEach(l => { const g = ings.find(i => i.id == l.ingredient_id); if (g) incoming[g.id] = (incoming[g.id] || 0) + l.packs * g.pack_size; })); c.data.forEach(r => stockMap[r.ingredient_id] = +r.stock);
   const low = ings.filter(i => i.low_stock > 0 && (stockMap[i.id] || 0) <= i.low_stock);
   $('tInv').textContent = low.length ? `Inventory (${low.length} low)` : 'Inventory'; $('menu').textContent = low.length ? '☰ ●' : '☰';
@@ -581,22 +653,30 @@ async function persist(status) {
     r = await db.from('sales').update(base).eq('id', id); if (r.error) return fail(r.error);
     stockFail(id, await adjustStock(id, old, lines(id), 'order edited'));
   } else {
-    r = await db.from('sales').insert(base).select().single(); if (r.error) return fail(r.error);
+    // C7: the client_id tag lets a sale whose connection dropped be finished by the offline queue, never duplicated
+    const cid = newId();
+    r = await db.from('sales').insert({ ...base, client_id: cid }).select().single();
+    if (r.error) return paid && netErr(r.error) ? { offline: true, client_id: cid } : fail(r.error);
     id = r.data.id;
     r = await db.from('sale_items').insert(lines(id));
+    if (r.error && paid && netErr(r.error)) return { offline: true, client_id: cid };   // the queue adds the items and stock to this sale
     if (r.error) { await db.from('sales').update({ voided: true }).eq('id', id); return fail(r.error); }
   }
   if (!cur) stockFail(id, await adjustStock(id, [], lines(id), 'sold'));
   loadInv();
   return { id, t, cash, pay };
 }
-$('saveOrd').onclick = async () => { const r = await persist('open'); if (r) { alert('Order saved as unpaid.'); $('clear').onclick(); } };
+$('saveOrd').onclick = async () => { if (isOffline()) return alert('Saving unpaid orders needs internet. While offline you can only Charge (paid sales).');
+  const r = await persist('open'); if (r) { alert('Order saved as unpaid.'); $('clear').onclick(); } };
 $('charge').onclick = async () => {
   // Money only goes into the drawer during a shift (new sales and paying unpaid orders alike)
+  if (isOffline()) return offlineCharge();
   const s = await db.from('shifts').select('id').is('closed_at', null).limit(1);
-  if (s.error) return alert('Could not check the shift: ' + s.error.message);
+  if (s.error) return netErr(s.error) ? offlineCharge() : alert('Could not check the shift: ' + s.error.message);
+  lsSet('shiftOpen', s.data.length > 0);
   if (!s.data.length) return alert('No shift is open. Open a shift (☰ → Shift) before charging.');
   const r = await persist('paid');
+  if (r && r.offline) return offlineCharge(r.client_id);
   if (r) { alert('Paid. Change: ' + P(r.pay === 'cash' ? r.cash - r.t.total : 0)); $('clear').onclick(); } };
 
 const ago = t => { const m = Math.round((Date.now() - new Date(t)) / 60000); return m < 60 ? m + ' min' : Math.floor(m / 60) + ' h ' + m % 60 + ' min'; };
@@ -997,7 +1077,9 @@ async function loadShift() {
 }
 let discounts = [], discSel = null;
 async function loadDiscounts() {
-  const r = await db.from('discounts').select('*').eq('active', true).order('name'); if (r.error) return console.warn(r.error.message);
+  let r = isOffline() ? { error: { message: 'offline' } } : await db.from('discounts').select('*').eq('active', true).order('name');
+  if (r.error) { const c = netErr(r.error) && lsGet('discounts', null); if (!c) return console.warn(r.error.message); r = { data: c }; }   // offline: saved copy
+  else lsSet('discounts', r.data);
   discounts = r.data; const keep = $('discSel').value, lab = d => d.kind === 'percent' ? +d.value + '%' : P(d.value);
   $('discSel').innerHTML = '<option value="">None / custom amount</option>' + discounts.map(d => `<option value="${d.id}">${esc(d.name)} (${lab(d)})</option>`).join(''); $('discSel').value = keep;
   $('discList').innerHTML = discounts.length ? '<table>' + discounts.map(d => `<tr><td>${esc(d.name)}</td><td>${lab(d)}</td><td><button data-dx="${d.id}">Delete</button></td></tr>`).join('') + '</table>' : '<small>No saved discounts yet.</small>';
