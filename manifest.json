@@ -1,0 +1,16 @@
+{
+  "name": "Leaf Lane POS",
+  "short_name": "Leaf Lane",
+  "description": "Point of sale for Leaf Lane Milktea",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "orientation": "any",
+  "background_color": "#f0e6d6",
+  "theme_color": "#8b5e3c",
+  "icons": [
+    { "src": "icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any" },
+    { "src": "icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any" },
+    { "src": "icon-maskable-512.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable" }
+  ]
+}

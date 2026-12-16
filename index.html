@@ -3,6 +3,15 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Milktea POS</title>
+<!-- C6: installable app (PWA). Files next to this page: manifest.json, sw.js, icon-192.png, icon-512.png, icon-maskable-512.png, apple-touch-icon.png -->
+<link rel="manifest" href="manifest.json">
+<meta name="theme-color" content="#8b5e3c">
+<link rel="icon" href="icon-192.png">
+<link rel="apple-touch-icon" href="apple-touch-icon.png">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Leaf Lane">
+<script>if ('serviceWorker' in navigator) addEventListener('load', () => navigator.serviceWorker.register('sw.js').catch(() => {}));</script>
 <style>
 *{box-sizing:border-box}[hidden]{display:none!important}body{margin:0;font-family:system-ui,sans-serif;background:#f4f1ec;color:#222}
 button,input,select{font:inherit;padding:10px;border-radius:8px;border:1px solid #ccc}
@@ -10,7 +19,7 @@ button{cursor:pointer;background:#fff}button.pri{background:#8b5e3c;color:#fff;b
 header{display:flex;flex-wrap:wrap;gap:8px;align-items:center;padding:10px;background:#fff;border-bottom:1px solid #ddd}
 header b{flex:1}#login{max-width:320px;margin:15vh auto;display:grid;gap:10px;padding:16px}
 .wrap{display:grid;grid-template-columns:1fr 340px;gap:12px;padding:12px}
-@media(max-width:800px){.wrap{grid-template-columns:1fr}}
+@media(max-width:800px){.wrap{grid-template-columns:1fr}}.wrap>*{min-width:0}
 .tabs{display:flex;gap:6px;flex-wrap:wrap;margin-bottom:10px}.tabs .on{background:#8b5e3c;color:#fff}
 .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(130px,1fr));gap:8px}
 .grid button{text-align:left;min-height:84px}.grid small{display:block;color:#777}
