@@ -53,6 +53,7 @@ table{width:100%;border-collapse:collapse}td,th{padding:6px;border-bottom:1px so
   <div id="sell" class="wrap">
     <div><div class="grid" id="grid"></div><div class="pages" id="tabs"></div></div>
     <div class="card">
+      <button id="pendBtn" hidden style="width:100%;margin-bottom:8px;background:#fff4d6;border:1px solid #e0c98f;font-weight:600"></button>
       <h3 style="margin-top:0" id="tkTitle">Current order</h3>
       <select id="dine" style="width:100%"><option>Dine in</option><option>Takeout</option><option>Delivery</option></select>
       <input id="cname" placeholder="Customer / table name (optional)" style="width:100%;margin-top:6px">
@@ -257,7 +258,7 @@ $('logout').onclick = async () => {
 $('drawer').addEventListener('click', e => { const b = e.target.closest('button');
   if (b && isOffline() && !['tSell', 'logout'].includes(b.id)) { e.stopPropagation(); alert('This screen needs internet. While offline you can take paid sales on the Sell screen; they are sent automatically when you are back online.'); } }, true);
 const show = v => ['sell', 'report', 'items', 'orders', 'inv', 'receipts', 'shift', 'expenses'].forEach(x => $(x).hidden = x !== v);
-$('tSell').onclick = () => { show('sell'); cacheShift(); };
+$('tSell').onclick = () => { show('sell'); cacheShift(); pendCount(); };
 $('tInv').onclick = () => { show('inv'); loadInv(); };
 $('tRcpt').onclick = () => { show('receipts'); loadReceipts(); };
 $('tShift').onclick = () => { show('shift'); loadShift(); };
@@ -268,7 +269,7 @@ $('tOrders').onclick = () => { show('orders'); loadOrders(); };
 async function start() {
   $('login').hidden = true; $('app').hidden = false;
   await loadItems(); setRange(new Date(), new Date()); loadInv(); loadDiscounts();
-  cacheShift(); syncQueue();
+  cacheShift(); syncQueue(); pendCount();
 }
 let allItems = [], editId = null;
 const esc = t => String(t ?? '').replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
@@ -667,7 +668,12 @@ async function persist(status) {
   return { id, t, cash, pay };
 }
 $('saveOrd').onclick = async () => { if (isOffline()) return alert('Saving unpaid orders needs internet. While offline you can only Charge (paid sales).');
-  const r = await persist('open'); if (r) { alert('Order saved as unpaid.'); $('clear').onclick(); } };
+  const r = await persist('open'); if (r) { alert('Order saved as unpaid.'); $('clear').onclick(); pendCount(); } };
+// C8: reminder on the Sell screen when unpaid orders are waiting; tap opens Orders
+const setPend = n => { const b = $('pendBtn'); b.hidden = !n; b.textContent = `⏳ ${n} unpaid order${n === 1 ? '' : 's'} waiting. Tap to view Orders`; };
+async function pendCount() { if (isOffline()) return;
+  const r = await db.from('sales').select('id', { count: 'exact', head: true }).eq('status', 'open').eq('voided', false); if (!r.error) setPend(r.count); }
+$('pendBtn').onclick = () => isOffline() ? alert('Orders needs internet.') : $('tOrders').onclick();
 $('charge').onclick = async () => {
   // Money only goes into the drawer during a shift (new sales and paying unpaid orders alike)
   if (isOffline()) return offlineCharge();
@@ -677,7 +683,7 @@ $('charge').onclick = async () => {
   if (!s.data.length) return alert('No shift is open. Open a shift (☰ → Shift) before charging.');
   const r = await persist('paid');
   if (r && r.offline) return offlineCharge(r.client_id);
-  if (r) { alert('Paid. Change: ' + P(r.pay === 'cash' ? r.cash - r.t.total : 0)); $('clear').onclick(); } };
+  if (r) { alert('Paid. Change: ' + P(r.pay === 'cash' ? r.cash - r.t.total : 0)); $('clear').onclick(); pendCount(); } };
 
 const ago = t => { const m = Math.round((Date.now() - new Date(t)) / 60000); return m < 60 ? m + ' min' : Math.floor(m / 60) + ' h ' + m % 60 + ' min'; };
 const tm = t => new Date(t).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
@@ -685,7 +691,7 @@ const lineText = s => s.sale_items.map(l => `${l.qty}× ${esc(l.item_name)} ${es
 async function loadOrders() {
   let r = await db.from('sales').select('*, sale_items(*)').eq('status', 'open').eq('voided', false).order('created_at');
   if (r.error) return alert(r.error.message);
-  openOrders = r.data;
+  openOrders = r.data; setPend(openOrders.length);
   $('openList').innerHTML = openOrders.length ? '<table>' + openOrders.map(s => `<tr><td>${esc(s.customer_name || 'Order #' + s.id)}</td>
     <td>${esc(s.dining_option)}</td><td>${lineText(s)}</td><td>${P(s.total)}</td><td>Ordered ${tm(s.created_at)}<br><small>waiting ${ago(s.created_at)}</small></td>
     <td style="white-space:nowrap"><button class="pri" data-o="${s.id}">Open / Pay</button> <button data-x="${s.id}">Cancel</button></td></tr>`).join('') + '</table>' : 'No unpaid orders.';
@@ -1072,6 +1078,11 @@ async function loadShift() {
   $('cmAdd').onclick = async () => { const a = num($('cmAmt').value); if (!(a > 0)) return alert('Enter an amount.');
     const r = await db.from('cash_moves').insert({ shift_id: sh.id, kind: $('cmKind').value, amount: a, note: $('cmNote').value.trim() || null }); if (r.error) return alert(r.error.message); loadShift(); };
   $('sClose').onclick = async () => { if ($('sCount').value === '') return alert('Enter the cash you counted.'); const c = num($('sCount').value);
+    // C8: every order must be paid or cancelled before the shift can close
+    const o = await db.from('sales').select('id', { count: 'exact', head: true }).eq('status', 'open').eq('voided', false);
+    if (o.error) return alert('Could not check unpaid orders: ' + o.error.message);
+    setPend(o.count);
+    if (o.count) return alert(`You still have ${o.count} unpaid order${o.count === 1 ? '' : 's'}. Pay or cancel ${o.count === 1 ? 'it' : 'them'} in ☰ → Orders before closing the shift.`);
     if (!confirm(`Expected ${P(expected)}, counted ${P(c)} (${c - expected >= 0 ? 'over' : 'short'} by ${P(Math.abs(c - expected))}). Close this shift?`)) return;
     const r = await db.from('shifts').update({ closed_at: new Date().toISOString(), expected_cash: expected, counted_cash: c }).eq('id', sh.id); if (r.error) return alert(r.error.message); loadShift(); };
 }
