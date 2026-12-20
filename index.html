@@ -242,7 +242,7 @@ async function syncQueue() {
       if (error) { if (netErr(error)) break; q.error = error.message; saveQueue(); continue; }   // connection lost: retry later
       queue = queue.filter(x => x.sale.client_id !== q.sale.client_id); saveQueue(); sent++;
     }
-  } finally { syncing = false; netBadge(); if (sent) loadInv(); }
+  } finally { syncing = false; netBadge(); if (sent) { loadInv(); cacheLists(); } }
 }
 const cacheShift = () => isOffline() || db.from('shifts').select('id').is('closed_at', null).limit(1).then(s => { if (!s.error) lsSet('shiftOpen', s.data.length > 0); });
 // A paid sale without internet: saved on this phone with the recipes, prices and costs it was rung up with
@@ -267,7 +267,7 @@ $('netBadge').onclick = () => { const bad = queue.filter(q => q.error);
   if (bad.length) alert('These sales are still saved on this phone and will be tried again:\n' + bad.map(q => `${new Date(q.sale.created_at).toLocaleString()} · ${P(q.sale.total)}: ${q.error}`).join('\n'));
   else if (isOffline()) alert(`No internet. ${queue.length ? sCount(queue.length) + ' saved on this phone will be sent automatically when you are back online.' : 'You can still take paid sales; they are sent when you are back online.'}`);
   syncQueue(); };
-addEventListener('online', () => { netBadge(); if (!$('app').hidden) { syncQueue(); loadItems(); loadInv(); loadDiscounts(); cacheShift(); } });
+addEventListener('online', () => { netBadge(); if (!$('app').hidden) { syncQueue(); loadItems(); loadInv(); loadDiscounts(); cacheShift(); cacheLists(); } });
 addEventListener('offline', netBadge);
 setInterval(() => { if (!$('app').hidden) syncQueue(); }, 60000);
 
@@ -285,7 +285,7 @@ $('logout').onclick = async () => {
   await db.auth.signOut(); location.reload(); };
 // Offline: only the Sell screen works (the other screens need live data)
 $('drawer').addEventListener('click', e => { const b = e.target.closest('button');
-  if (b && isOffline() && !['tSell', 'logout'].includes(b.id)) { e.stopPropagation(); alert('This screen needs internet. While offline you can take paid sales on the Sell screen; they are sent automatically when you are back online.'); } }, true);
+  if (b && isOffline() && !['tSell', 'tOrders', 'tRcpt', 'logout'].includes(b.id)) { e.stopPropagation(); alert('This screen needs internet. While offline you can use Sell, Orders and Receipts; offline sales are sent automatically when you are back online.'); } }, true);
 const show = v => ['sell', 'report', 'items', 'orders', 'inv', 'receipts', 'shift', 'expenses'].forEach(x => $(x).hidden = x !== v);
 $('tSell').onclick = () => { show('sell'); cacheShift(); pendCount(); };
 $('tInv').onclick = () => { show('inv'); loadInv(); };
@@ -298,8 +298,13 @@ $('tOrders').onclick = () => { show('orders'); loadOrders(); };
 async function start() {
   $('login').hidden = true; $('app').hidden = false; setHH();
   await loadItems(); setRange(new Date(), new Date()); loadInv(); loadDiscounts();
-  cacheShift(); syncQueue(); pendCount();
+  cacheShift(); syncQueue(); pendCount(); cacheLists();
 }
+// C10: keep a copy of Orders and Receipts on this phone so they can be viewed offline
+async function cacheLists() { if (isOffline()) return;
+  const [o, r] = await Promise.all([db.from('sales').select('*, sale_items(*)').eq('status', 'open').eq('voided', false).order('created_at'),
+    db.from('sales').select('*, sale_items(*)').eq('status', 'paid').order('paid_at', { ascending: false }).limit(150)]);
+  if (!o.error) lsSet('orders', { at: Date.now(), data: o.data }); if (!r.error) lsSet('rcpts', { at: Date.now(), data: r.data }); }
 let allItems = [], editId = null;
 const esc = t => String(t ?? '').replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
 async function loadItems() {
@@ -711,7 +716,7 @@ $('saveOrd').onclick = async () => { if (isOffline()) return alert('Saving unpai
 const setPend = n => { const b = $('pendBtn'); b.hidden = !n; b.textContent = `⏳ ${n} unpaid order${n === 1 ? '' : 's'} waiting. Tap to view Orders`; };
 async function pendCount() { if (isOffline()) return;
   const r = await db.from('sales').select('id', { count: 'exact', head: true }).eq('status', 'open').eq('voided', false); if (!r.error) setPend(r.count); }
-$('pendBtn').onclick = () => isOffline() ? alert('Orders needs internet.') : $('tOrders').onclick();
+$('pendBtn').onclick = () => $('tOrders').onclick();
 $('charge').onclick = async () => {
   // Money only goes into the drawer during a shift (new sales and paying unpaid orders alike)
   if (isOffline()) return offlineCharge();
@@ -722,20 +727,30 @@ $('charge').onclick = async () => {
   const r = await persist('paid');
   if (r && r.offline) return offlineCharge(r.client_id);
   if (r) { alert('Paid. Change: ' + P(r.pay === 'cash' ? r.cash - r.t.total : 0)); $('clear').onclick(); pendCount(); } };
+// C10: one tap = one sale. While a sale is saving, Save unpaid, Charge and Clear are locked, so extra taps do nothing.
+let busy = false;
+['saveOrd', 'charge'].forEach(id => { const fn = $(id).onclick; $(id).onclick = async () => {
+  if (busy) return; busy = true; const b = $(id), txt = b.textContent;
+  ['saveOrd', 'charge', 'clear'].forEach(x => $(x).disabled = true); b.textContent = 'Saving…';
+  try { await fn(); cacheLists(); } finally { busy = false; ['saveOrd', 'charge', 'clear'].forEach(x => $(x).disabled = false); b.textContent = txt; if (id === 'charge') renderCart(); } }; });
 
 const ago = t => { const m = Math.round((Date.now() - new Date(t)) / 60000); return m < 60 ? m + ' min' : Math.floor(m / 60) + ' h ' + m % 60 + ' min'; };
 const tm = t => new Date(t).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
 const lineText = s => s.sale_items.map(l => `${l.qty}× ${esc(l.item_name)} ${esc(l.size)}`).join(', ');
 async function loadOrders() {
-  let r = await db.from('sales').select('*, sale_items(*)').eq('status', 'open').eq('voided', false).order('created_at');
-  if (r.error) return alert(r.error.message);
-  openOrders = r.data; setPend(openOrders.length);
-  $('openList').innerHTML = openOrders.length ? '<table>' + openOrders.map(s => `<tr><td>${esc(s.customer_name || 'Order #' + s.id)}</td>
+  // C10: offline, show the list saved on this phone the last time Orders was opened online
+  let r = isOffline() ? { error: { message: 'offline' } } : await db.from('sales').select('*, sale_items(*)').eq('status', 'open').eq('voided', false).order('created_at');
+  const c = r.error && netErr(r.error) && lsGet('orders', null);
+  if (r.error && !c) return alert(netErr(r.error) ? 'No saved copy of Orders on this phone yet. Open Orders once with internet first.' : r.error.message);
+  if (!r.error) lsSet('orders', { at: Date.now(), data: r.data });
+  openOrders = r.error ? c.data : r.data; setPend(openOrders.length);
+  $('openList').innerHTML = (r.error ? `<div style="background:#fff4d6;padding:8px;border-radius:8px;margin-bottom:8px">Offline: showing the orders saved on this phone at ${new Date(c.at).toLocaleString()}. Paying or cancelling an order needs internet.</div>` : '') + (openOrders.length ? '<table>' + openOrders.map(s => `<tr><td>${esc(s.customer_name || 'Order #' + s.id)}</td>
     <td>${esc(s.dining_option)}</td><td>${lineText(s)}</td><td>${P(s.total)}</td><td>Ordered ${tm(s.created_at)}<br><small>waiting ${ago(s.created_at)}</small></td>
-    <td style="white-space:nowrap"><button class="pri" data-o="${s.id}">Open / Pay</button> <button data-x="${s.id}">Cancel</button></td></tr>`).join('') + '</table>' : 'No unpaid orders.';
-  $('openList').querySelectorAll('[data-o]').forEach(b => b.onclick = () => openOrder(openOrders.find(s => s.id == b.dataset.o)));
+    <td style="white-space:nowrap"><button class="pri" data-o="${s.id}">Open / Pay</button> <button data-x="${s.id}">Cancel</button></td></tr>`).join('') + '</table>' : 'No unpaid orders.');
+  const needNet = () => isOffline() && (alert('Paying or cancelling an unpaid order needs internet.'), true);
+  $('openList').querySelectorAll('[data-o]').forEach(b => b.onclick = () => needNet() || openOrder(openOrders.find(s => s.id == b.dataset.o)));
   $('openList').querySelectorAll('[data-x]').forEach(b => b.onclick = async () => {
-    if (!confirm('Cancel this unpaid order?') || !(await invReady())) return;
+    if (needNet() || !confirm('Cancel this unpaid order?') || !(await invReady())) return;
     const o = openOrders.find(s => s.id == b.dataset.x); const se = await adjustStock(o.id, o.sale_items, [], 'order cancelled');
     if (se) return alert('Could not return the stock, so the order was NOT cancelled: ' + se.message);
     const r = await db.from('sales').update({ voided: true }).eq('id', b.dataset.x).select('id');
@@ -1068,15 +1083,22 @@ $('csvM').onclick = async () => { const f = $('from').value, t = $('to').value, 
   const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob(['﻿' + moveCSV(rows)], { type: 'text/csv' })); a.download = `stock-movement-${f}-to-${t}.csv`; a.click(); };
 let rcpts = [], rSel = null;
 async function loadReceipts() {
-  const r = await db.from('sales').select('*, sale_items(*)').eq('status', 'paid').order('paid_at', { ascending: false }).limit(300);
-  if (r.error) return alert(r.error.message); rcpts = r.data;
+  // C10: offline, show the receipts saved on this phone; sales made offline and not yet sent are listed on top
+  const r = isOffline() ? { error: { message: 'offline' } } : await db.from('sales').select('*, sale_items(*)').eq('status', 'paid').order('paid_at', { ascending: false }).limit(300);
+  const c = r.error && netErr(r.error) && lsGet('rcpts', null);
+  if (r.error && !c && !queue.length) return alert(netErr(r.error) ? 'No saved copy of Receipts on this phone yet. Open Receipts once with internet first.' : r.error.message);
+  if (!r.error) lsSet('rcpts', { at: Date.now(), data: r.data.slice(0, 150) });
+  rOff = r.error ? (c ? c.at : 0) : null;
+  const waiting = queue.map((q, k) => ({ ...q.sale, id: 'w' + k, status: 'paid', voided: false, waiting: true, sale_items: q.sale.lines })).reverse();
+  rcpts = waiting.concat(r.error ? (c ? c.data : []) : r.data);
   if (!rSel || !rcpts.find(s => s.id == rSel)) rSel = rcpts[0] && rcpts[0].id; drawReceipts();
 }
+let rOff = null;
 function drawReceipts() {
-  let lastDay = '', html = '';
+  let lastDay = '', html = rOff === null ? '' : `<div style="background:#fff4d6;padding:8px;border-radius:8px;margin-bottom:6px">Offline: ${rOff ? 'showing the receipts saved on this phone at ' + new Date(rOff).toLocaleString() : 'no saved receipts on this phone yet'}. Refunds need internet.</div>`;
   rcpts.forEach(s => { const d = new Date(s.paid_at).toLocaleDateString(undefined, { weekday: 'long', year: 'numeric', month: 'long', day: 'numeric' });
     if (d !== lastDay) { html += `<div style="color:#8b5e3c;padding:10px 4px;font-weight:600">${d}</div>`; lastDay = d; }
-    html += `<div class="line" data-rc="${s.id}" style="cursor:pointer;padding:10px 6px;border-bottom:1px solid #eee;${s.id == rSel ? 'background:#f4f1ec;' : ''}${s.voided ? 'opacity:.45;' : ''}"><span><b>${P(s.total)}</b><br><small>${tm(s.paid_at)} · ${esc(payLabel(s.payment_type))}${s.voided ? ' · refunded' : ''}</small></span><small>#${s.id}</small></div>`; });
+    html += `<div class="line" data-rc="${s.id}" style="cursor:pointer;padding:10px 6px;border-bottom:1px solid #eee;${s.id == rSel ? 'background:#f4f1ec;' : ''}${s.voided ? 'opacity:.45;' : ''}"><span><b>${P(s.total)}</b><br><small>${tm(s.paid_at)} · ${esc(payLabel(s.payment_type))}${s.voided ? ' · refunded' : ''}</small></span><small>${s.waiting ? '⏳ not sent yet' : '#' + s.id}</small></div>`; });
   const s = rcpts.find(x => x.id == rSel);
   const detail = !s ? 'No receipts yet.' : `<div style="text-align:center;margin-bottom:8px"><div style="font-size:2em">${P(s.total)}</div><small>Total</small></div><hr>
     <div class="row"><span>${esc(s.dining_option)}</span><span>${esc(s.customer_name || '')}</span></div><hr>
@@ -1084,11 +1106,11 @@ function drawReceipts() {
     ${+s.discount ? `<div class="row"><span>Discount</span><span>-${P(s.discount)}</span></div>` : ''}<div class="row big"><span>Total</span><span>${P(s.total)}</span></div>
     <div class="row"><span>Payment</span><span>${esc(payLabel(s.payment_type))}</span></div>
     ${s.payment_type === 'cash' ? `<div class="row"><span>Cash</span><span>${P(s.cash_received)}</span></div><div class="row"><span>Change</span><span>${P(s.change_given)}</span></div>` : s.payment_ref ? `<div class="row"><span>Reference No.</span><span>${esc(s.payment_ref)}</span></div>` : ''}<hr>
-    <div class="row"><small>Ordered ${new Date(s.created_at).toLocaleString()}</small><small>#${s.id}</small></div><div class="row"><small>Paid ${new Date(s.paid_at).toLocaleString()}</small></div>
-    ${s.voided ? '<p><b>Refunded</b></p>' : '<button id="rcRefund" style="width:100%;margin-top:8px">Refund</button>'}`;
+    <div class="row"><small>Ordered ${new Date(s.created_at).toLocaleString()}</small><small>${s.waiting ? 'Number given when sent' : '#' + s.id}</small></div><div class="row"><small>Paid ${new Date(s.paid_at).toLocaleString()}</small></div>
+    ${s.waiting ? '<p style="background:#fff4d6;padding:8px;border-radius:8px">⏳ Made offline and saved on this phone. It is sent automatically when you are back online.</p>' : s.voided ? '<p><b>Refunded</b></p>' : '<button id="rcRefund" style="width:100%;margin-top:8px">Refund</button>'}`;
   $('rcptBody').innerHTML = `<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:12px"><div style="max-height:75vh;overflow:auto">${html || 'No receipts yet.'}</div><div class="card" style="border:1px solid #ddd;align-self:start">${detail}</div></div>`;
   $('rcptBody').querySelectorAll('[data-rc]').forEach(x => x.onclick = () => { rSel = x.dataset.rc; drawReceipts(); });
-  if ($('rcRefund')) $('rcRefund').onclick = async () => { if (!confirm('Refund this receipt?')) return;
+  if ($('rcRefund')) $('rcRefund').onclick = async () => { if (isOffline()) return alert('Refunds need internet.'); if (!confirm('Refund this receipt?')) return;
     const r = await db.from('sales').update({ voided: true }).eq('id', s.id); if (r.error) return alert(r.error.message); loadReceipts(); };
 }
 async function loadShift() {
