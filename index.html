@@ -1195,7 +1195,8 @@ const hcalc = hs => { const o = { gross: 0, refunds: 0, disc: 0, net: 0, cost: 0
   hs.forEach(h => { o.gross += +h.gross; o.refunds += +h.refunds; o.disc += +h.discounts; o.net += +h.net; o.cost += +h.cost; }); o.profit = o.net - o.cost; return o; };
 const addc = (a, b) => { const o = {}; for (const k in a) o[k] = a[k] + b[k]; return o; };
 // Inventory purchases are not operating expenses: ingredients and packaging become stock and reach COGS when sold.
-const INV_EXP_CATS = ['Ingredients / Raw Materials', 'Packaging'];
+// C12: money the owner takes out for personal use is not a business cost either, so it stays out of the P&L too.
+const INV_EXP_CATS = ['Ingredients / Raw Materials', 'Packaging', "Owner's Withdrawal (personal)"];
 async function fetchExp(from, to, byCat) {
   if ($('tod').value !== '0-24') return 0;
   const r = await db.from('expenses').select('category, amount').gte('expense_date', day(from)).lt('expense_date', day(to));
@@ -1501,7 +1502,7 @@ function drawCats() {
 $('cAdd').onclick = async () => { const nm = $('cNew').value.trim(); if (!nm) return;
   if (allCats().some(c => c.toLowerCase() === nm.toLowerCase())) return alert('That category already exists.');
   const r = await db.from('categories').upsert({ name: nm }, { onConflict: 'name', ignoreDuplicates: true }); if (r.error) return alert(r.error.message); $('cNew').value = ''; loadCats(); };
-const EXP_CATS = ['Ingredients / Raw Materials', 'Packaging', 'Supplies', 'Equipment', 'Equipment Maintenance', 'Rent / Space Rental', 'Utilities', 'Transportation / Delivery', 'Marketing / Advertising', 'Labor / Wages', 'Event / Bazaar Fees', 'Business Permits / Fees', 'Bank / Payment Fees', 'Other'];
+const EXP_CATS = ['Ingredients / Raw Materials', 'Packaging', 'Supplies', 'Equipment', 'Equipment Maintenance', 'Rent / Space Rental', 'Utilities', 'Transportation / Delivery', 'Marketing / Advertising', 'Labor / Wages', 'Event / Bazaar Fees', 'Business Permits / Fees', 'Bank / Payment Fees', 'Other', "Owner's Withdrawal (personal)"];
 const PAY_METHODS = ['Cash', 'GCash', 'Bank transfer', 'Card', 'Other'];
 const opt = (list, sel, all) => (all ? `<option value="">${all}</option>` : '') + list.map(x => `<option${x === sel ? ' selected' : ''}>${esc(x)}</option>`).join('');
 let expEdit = null;
