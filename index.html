@@ -710,7 +710,7 @@ addEventListener('resize', setHH); setHH();
 ['disc', 'cash'].forEach(id => $(id).oninput = renderCart);
 $('pay').onchange = () => $('refRow').hidden = $('pay').value === 'cash';
 const PAY_LABEL = { cash: 'Cash', gcash: 'GCash', bank: 'Bank Transfer' }, payLabel = t => PAY_LABEL[t] || t || '';
-$('clear').onclick = () => { cart = {}; custom = {}; cur = null; discSel = null; $('discSel').value = ''; $('disc').disabled = false; $('disc').value = ''; $('cash').value = ''; $('payRef').value = ''; $('cname').value = ''; $('dine').value = 'Dine in'; $('tkTitle').textContent = 'Current order'; renderCart(); };
+$('clear').onclick = () => { cart = {}; custom = {}; cur = null; discSel = null; $('discSel').value = ''; $('disc').disabled = false; $('disc').value = ''; $('cash').value = ''; $('payRef').value = ''; $('pay').value = 'cash'; $('refRow').hidden = true; /* C14: back to Cash after every order */ $('cname').value = ''; $('dine').value = 'Dine in'; $('tkTitle').textContent = 'Current order'; renderCart(); };
 const fail = e => { alert(e.message); return null; };
 // The order is already saved at this point, so only warn (returning null would let Charge create a duplicate sale)
 const stockFail = (id, e) => { if (e) alert(`Order #${id} was saved, but its stock was NOT updated: ${e.message}\nCheck Inventory > History and fix the stock with Count.`); };
