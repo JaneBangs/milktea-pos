@@ -18,12 +18,13 @@ const offlinePage = () => new Response(
 self.addEventListener('fetch', e => {
   const r = e.request; if (r.method !== 'GET') return;
   if (r.mode === 'navigate') {
-    e.respondWith(fetch(r).then(res => { if (res.ok) { const copy = res.clone(); caches.open(C).then(c => c.put('./', copy)); } return res; })
+    // C15: no-store, so the phone's browser never hands back an older copy of the page while online
+    e.respondWith(fetch(r.url, { cache: 'no-store', credentials: 'same-origin' }).then(res => { if (res.ok) { const copy = res.clone(); caches.open(C).then(c => c.put('./', copy)); } return res; })
       .catch(() => caches.match('./').then(m => m || offlinePage())));
     return;
   }
   const u = new URL(r.url), keep = u.origin === location.origin || u.hostname === 'cdn.jsdelivr.net' || u.pathname.includes('/storage/v1/object/public/');
-  if (!keep) return;   // database and login: straight to the internet
+  if (!keep || u.searchParams.has('llv')) return;   // database and login, and the app's update check: straight to the internet
   e.respondWith(caches.match(r).then(m => {
     const net = fetch(r).then(res => { if (res.ok || res.type === 'opaque') { const copy = res.clone(); caches.open(C).then(c => c.put(r, copy)); } return res; }).catch(() => m || Response.error());
     return m || net; }));

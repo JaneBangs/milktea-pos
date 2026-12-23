@@ -223,7 +223,47 @@ const newId = () => crypto.randomUUID ? crypto.randomUUID() : 'xxxxxxxx-xxxx-4xx
 const hasSavedLogin = () => { try { return Object.keys(localStorage).some(k => /^sb-.+-auth-token$/.test(k)); } catch (e) { return false; } };
 let queue = lsGet('queue', []), syncing = false;
 const saveQueue = () => { if (!lsSet('queue', queue)) alert('⚠ This phone could not store the offline sales list. Free up storage space and do not clear the app\'s data.'); };
-const sCount = n => n + ' sale' + (n === 1 ? '' : 's');
+const sCount = n => n + ' item' + (n === 1 ? '' : 's');
+// C15: the same queue also holds other changes made offline, as { op }: shift open/close, cash in/out, expenses, refunds,
+// and changing or cancelling an unpaid order that was already sent. Everything is sent in the order it was made.
+// Each change carries its own client_id tag (update 22), so a change sent twice is saved once.
+const qk = q => (q.sale || q.op).client_id;
+const OPS = { expense: 'Expense', shiftOpen: 'Open shift', shiftClose: 'Close shift', cash: 'Cash in/out', refund: 'Refund', cancel: 'Cancel order', edit: 'Change order' };
+const qLabel = q => q.sale ? `${new Date(q.sale.created_at).toLocaleString()} · ${P(q.sale.total)}` : `${OPS[q.op.kind]} · ${new Date(q.op.at).toLocaleString()}`;
+const queueOp = (op, msg) => { op.client_id = op.client_id || newId(); op.at = op.at || new Date().toISOString(); queue.push({ op }); saveQueue(); netBadge(); if (msg) alert(msg); syncQueue(); };
+const tagUp = (t, rows) => db.from(t).upsert(rows, { onConflict: 'client_id', ignoreDuplicates: true });   // already saved (same tag): skipped
+const sameLines = (a, b) => a.length === b.length && a.every(l => b.some(x => x.item_id == l.item_id && +x.qty === +l.qty));
+const moveRows = (oid, oldL, newL, reason) => { const a = usage(newL), o = usage(oldL), m = [];   // the stock change, as tagged rows
+  new Set([...Object.keys(a), ...Object.keys(o)]).forEach(id => { const d = (o[id] || 0) - (a[id] || 0);
+    if (Math.abs(d) > 1e-9) m.push({ client_id: newId(), ingredient_id: +id, delta: d, reason, note: 'Order #' + oid }); }); return m; };
+async function runOp(o) {   // returns an error, or null when done (or skipped with a message)
+  let r;
+  if (o.kind === 'expense') return (await tagUp('expenses', o.row)).error;
+  if (o.kind === 'shiftOpen') return (await tagUp('shifts', { client_id: o.client_id, starting_cash: o.starting_cash, opened_at: o.at })).error;
+  if (o.kind === 'cash' || o.kind === 'shiftClose') {
+    let id = o.shift_id;
+    if (!id) { r = await db.from('shifts').select('id').eq('client_id', o.shift_cid).maybeSingle(); if (r.error) return r.error; if (!r.data) return { message: 'Its shift is not saved online yet.' }; id = r.data.id; }
+    if (o.kind === 'cash') return (await tagUp('cash_moves', { client_id: o.client_id, shift_id: id, kind: o.dir, amount: o.amount, note: o.note, created_at: o.at })).error;
+    return (await db.from('shifts').update({ closed_at: o.at, expected_cash: o.expected, counted_cash: o.counted }).eq('id', id).is('closed_at', null)).error;
+  }
+  if (o.kind === 'refund') return (await (o.sale_id ? db.from('sales').update({ voided: true }).eq('id', o.sale_id) : db.from('sales').update({ voided: true }).eq('client_id', o.sale_cid))).error;
+  // cancel / change an unpaid order that was already sent: only if nobody changed it online in the meantime
+  r = await db.from('sales').select('status, voided, sale_items(item_id, qty)').eq('id', o.sale_id).maybeSingle(); if (r.error) return r.error;
+  const s = r.data;
+  if (o.kind === 'cancel') {
+    if (s && s.voided) return null;   // already cancelled
+    if (!s || s.status !== 'open' || !sameLines(s.sale_items, o.old)) { alert(`Order #${o.sale_id} was paid or changed online, so it was NOT cancelled from this phone. Check it in Orders.`); return null; }
+    if (o.moves.length) { r = await tagUp('stock_moves', o.moves); if (r.error) return r.error; }
+    return (await db.from('sales').update({ voided: true }).eq('id', o.sale_id).eq('status', 'open')).error;
+  }
+  const done = s && sameLines(s.sale_items, o.lines);
+  if (!s || s.voided || s.status !== 'open' || (!done && !sameLines(s.sale_items, o.old))) { alert(`Order #${o.sale_id} was paid, cancelled or changed online, so the changes made on this phone were NOT applied. Check it in Orders.`); return null; }
+  if (!done) { r = await db.from('sale_items').delete().eq('sale_id', o.sale_id); if (r.error) return r.error;
+    r = await db.from('sale_items').insert(o.lines.map(l => ({ sale_id: o.sale_id, ...l }))); if (r.error) return r.error; }
+  r = await db.from('sales').update(o.base).eq('id', o.sale_id); if (r.error) return r.error;
+  if (o.moves.length) { r = await tagUp('stock_moves', o.moves); if (r.error) return r.error; }
+  return null;
+}
 function netBadge() {
   const b = $('netBadge'), n = queue.length, bad = queue.filter(q => q.error).length;
   b.hidden = !isOffline() && !n;
@@ -238,6 +278,9 @@ async function syncQueue() {
     if (!session) { queue.forEach(q => q.error = 'Not logged in. Log out and log in again to send it.'); saveQueue(); return; }
     for (const q of [...queue]) {
       delete q.error;
+      if (q.op) { const e = await runOp(q.op);   // C15
+        if (e) { if (netErr(e)) break; q.error = e.message || String(e); saveQueue(); continue; }
+        queue = queue.filter(x => qk(x) !== q.op.client_id); saveQueue(); sent++; continue; }
       if (q.sale.pay_id) {   // C11: an unpaid order paid offline; mark it paid only if it is still unpaid (a retry never pays twice)
         const s = q.sale, r = await db.from('sales').update({ status: 'paid', paid_at: s.paid_at, payment_type: s.payment_type, payment_ref: s.payment_ref, cash_received: s.cash_received, change_given: s.change_given })
           .eq('id', s.pay_id).eq('status', 'open').eq('voided', false).select('id');
@@ -245,11 +288,11 @@ async function syncQueue() {
         if (!r.data.length) { const c = await db.from('sales').select('status, voided').eq('id', s.pay_id).maybeSingle();
           if (c.error) { if (netErr(c.error)) break; q.error = c.error.message; saveQueue(); continue; }
           if (!c.data || c.data.voided) alert(`Order #${s.pay_id} was paid offline, but it had been cancelled online, so the payment was NOT recorded. Check that order and the cash drawer.`); }
-        queue = queue.filter(x => x.sale.client_id !== s.client_id); saveQueue(); sent++; continue;
+        queue = queue.filter(x => qk(x) !== s.client_id); saveQueue(); sent++; continue;
       }
       const { error } = await db.rpc('sync_offline_sale', { p: q.sale });
       if (error) { if (netErr(error)) break; q.error = error.message; saveQueue(); continue; }   // connection lost: retry later
-      queue = queue.filter(x => x.sale.client_id !== q.sale.client_id); saveQueue(); sent++;
+      queue = queue.filter(x => qk(x) !== q.sale.client_id); saveQueue(); sent++;
     }
   } finally { syncing = false; netBadge(); if (sent) { loadInv(); cacheLists(); } }
 }
@@ -262,8 +305,9 @@ function offlineCharge(cid, status = 'paid') {
   const paid = status === 'paid', qid = isQ(cur) ? cur.slice(1) : null;
   if (!Object.keys(cart).length) return alert('The order is empty.');
   if (paid && !lsGet('shiftOpen', false)) return alert('No shift was open the last time the app was online. Connect to the internet and open a shift (☰ → Shift) before charging.');
-  if (cur && !qid) return paid ? offlinePay() : alert('Changing an unpaid order that was already sent needs internet. You can still pay it as it is.');
-  const old = qid && queue.find(q => q.sale.client_id === qid);
+  if (cur && !qid) { if (paid) return offlinePay();   // C15: an order that was already sent can be changed offline too
+    if (offlineEdit()) { alert('Changes saved on this phone (no internet). They will be sent automatically when you are back online.'); $('clear').onclick(); pendCount(); syncQueue(); } return; }
+  const old = qid && queue.find(q => q.sale && q.sale.client_id === qid);
   if (qid && !old) return alert('This order was already sent. Open it again from Orders.');
   if (old && syncing) return alert('This order is being sent right now. Try again in a moment.');
   if (!ings.length) return alert('Not saved: the recipes are not stored on this phone yet, so stock cannot be calculated. Open the app once with internet first.');
@@ -285,11 +329,12 @@ function offlineCharge(cid, status = 'paid') {
 function offlinePay() {
   const o = openOrders.find(s => s.id == cur);
   if (!o) return alert('This order is not in the list saved on this phone, so it can only be paid when you are online.');
-  if (queue.some(q => q.sale.pay_id == o.id)) return alert(`Order #${o.id} is already paid and waiting to be sent.`);
+  if (gone(o.id)) return alert(`Order #${o.id} is already paid or cancelled and waiting to be sent.`);
   const t = totals(), same = Math.abs(t.total - o.total) < 0.005 && o.sale_items.length === Object.keys(cart).length && o.sale_items.every(l => +cart[l.item_id] === +l.qty);
-  if (!same) return alert('Changing the items or discount of an unpaid order needs internet. Pay it exactly as it was saved, or wait until you are online.');
-  const cash = +$('cash').value || 0, pay = $('pay').value, cashPay = pay === 'cash', total = +o.total;
-  if (cashPay && cash < total) return alert('Cash received is less than the total.');
+  const cash = +$('cash').value || 0, pay = $('pay').value, cashPay = pay === 'cash';
+  if (cashPay && cash < t.total) return alert('Cash received is less than the total.');
+  if (!same && !offlineEdit()) return;   // C15: changed before paying: the change is sent first, then the payment
+  const total = +o.total;
   const sale = { client_id: newId(), pay_id: o.id, created_at: o.created_at, paid_at: new Date().toISOString(), subtotal: o.subtotal, discount: o.discount, total,
     dining_option: o.dining_option, customer_name: o.customer_name, payment_type: pay, payment_ref: cashPay ? null : $('payRef').value.trim() || null,
     cash_received: cashPay ? cash : null, change_given: cashPay ? cash - total : null, lines: o.sale_items };
@@ -298,9 +343,24 @@ function offlinePay() {
   alert(`Order #${o.id} paid and saved on this phone (no internet). It will be sent automatically when you are back online.\nChange: ` + P(cashPay ? cash - total : 0));
   $('clear').onclick(); syncQueue();
 }
+// C15: change an unpaid order that was already sent (items, discount, name, dine option) without internet.
+// Updates the copy on this phone so the order can be paid or changed again offline. Returns true when queued.
+function offlineEdit() {
+  const o = openOrders.find(s => s.id == cur);
+  if (!o) { alert('This order is not in the list saved on this phone, so it can only be changed when you are online.'); return false; }
+  if (gone(o.id)) { alert(`Order #${o.id} is already paid or cancelled and waiting to be sent.`); return false; }
+  if (!ings.length) { alert('Not saved: the recipes are not stored on this phone yet, so stock cannot be calculated. Open the app once with internet first.'); return false; }
+  const t = totals(), lines = Object.entries(cart).map(([iid, q]) => { const i = items.find(x => x.id == iid);
+    return { item_id: i.id, item_name: i.name, size: i.size, qty: q, unit_price: pr(i), unit_cogs: i.cogs }; });
+  const base = { subtotal: t.sub, discount: t.disc, total: t.total, dining_option: $('dine').value, customer_name: $('cname').value.trim() || null };
+  queueOp({ kind: 'edit', sale_id: o.id, old: o.sale_items.map(l => ({ item_id: l.item_id, qty: +l.qty })), lines, base, moves: moveRows(o.id, o.sale_items, lines, 'order edited') });
+  Object.assign(o, base, { sale_items: lines });
+  const c = lsGet('orders', null); if (c) { c.data = c.data.map(s => s.id == o.id ? o : s); lsSet('orders', c); }
+  return true;
+}
 $('netBadge').onclick = () => { const bad = queue.filter(q => q.error);
-  if (bad.length) alert('These sales are still saved on this phone and will be tried again:\n' + bad.map(q => `${new Date(q.sale.created_at).toLocaleString()} · ${P(q.sale.total)}: ${q.error}`).join('\n'));
-  else if (isOffline()) alert(`No internet. ${queue.length ? sCount(queue.length) + ' saved on this phone will be sent automatically when you are back online.' : 'You can still take paid sales; they are sent when you are back online.'}`);
+  if (bad.length) alert('These are still saved on this phone and will be tried again:\n' + bad.map(q => `${qLabel(q)}: ${q.error}`).join('\n'));
+  else if (isOffline()) alert(`No internet. ${queue.length ? sCount(queue.length) + ' saved on this phone will be sent automatically when you are back online.' : 'You can keep working; what you save is sent when you are back online.'}`);
   syncQueue(); };
 addEventListener('online', () => { netBadge(); if (!$('app').hidden) { syncQueue(); loadItems(); loadInv(); loadDiscounts(); cacheShift(); cacheLists(); } });
 addEventListener('offline', netBadge);
@@ -318,9 +378,21 @@ $('loginBtn').onclick = async () => {
 $('logout').onclick = async () => {
   if (queue.length && !confirm(`${sCount(queue.length)} made offline ${queue.length === 1 ? 'is' : 'are'} not sent yet. ${queue.length === 1 ? 'It stays' : 'They stay'} on this phone and ${queue.length === 1 ? 'is' : 'are'} sent after you log in again. Log out anyway?`)) return;
   await db.auth.signOut(); location.reload(); };
-// Offline: only the Sell screen works (the other screens need live data)
+// Offline: Report, Items and Inventory need live data (C15: Shift and Expenses work offline too)
 $('drawer').addEventListener('click', e => { const b = e.target.closest('button');
-  if (b && isOffline() && !['tSell', 'tOrders', 'tRcpt', 'logout'].includes(b.id)) { e.stopPropagation(); alert('This screen needs internet. While offline you can use Sell, Orders and Receipts; offline sales are sent automatically when you are back online.'); } }, true);
+  if (b && isOffline() && !['tSell', 'tOrders', 'tRcpt', 'tShift', 'tExp', 'logout'].includes(b.id)) { e.stopPropagation(); alert('This screen needs internet. While offline you can use Sell, Orders, Receipts, Shift and Expenses; what you save is sent automatically when you are back online.'); } }, true);
+// C15: pick up new versions of the app. While online, check every few minutes and whenever the app comes back on screen;
+// when a newer version is on the website, show a bar. Tapping it reloads (never by itself, so an order is never lost).
+const APP_V = 'c15';
+const updBar = document.createElement('div'); updBar.hidden = true;
+updBar.style.cssText = 'position:fixed;top:0;left:0;right:0;z-index:60;background:#8b5e3c;color:#fff;padding:12px;text-align:center;font-weight:600;cursor:pointer';
+updBar.textContent = '⬆ New version of the POS is ready. Tap here to update.'; document.body.appendChild(updBar);
+updBar.onclick = () => { if (Object.keys(cart).length && !confirm('The current order on screen will be cleared. Update now?')) return; location.reload(); };
+async function checkUpdate() { if (isOffline() || !updBar.hidden) return;
+  try { const t = await (await fetch(location.pathname + '?llv=' + Date.now(), { cache: 'no-store' })).text(), m = t.match(/const APP_V = '([^']+)'/);
+    if (m && m[1] !== APP_V) updBar.hidden = false; } catch (e) {} }
+setInterval(checkUpdate, 5 * 60000); addEventListener('online', checkUpdate);
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') { checkUpdate(); syncQueue(); } });
 const show = v => ['sell', 'report', 'items', 'orders', 'inv', 'receipts', 'shift', 'expenses'].forEach(x => $(x).hidden = x !== v);
 $('tSell').onclick = () => { show('sell'); cacheShift(); pendCount(); };
 $('tInv').onclick = () => { show('inv'); loadInv(); };
@@ -333,13 +405,14 @@ $('tOrders').onclick = () => { show('orders'); loadOrders(); };
 async function start() {
   $('login').hidden = true; $('app').hidden = false; setHH();
   await loadItems(); setRange(new Date(), new Date()); loadInv(); loadDiscounts();
-  cacheShift(); syncQueue(); pendCount(); cacheLists();
+  cacheShift(); syncQueue(); pendCount(); cacheLists(); checkUpdate();
 }
 // C10: keep a copy of Orders and Receipts on this phone so they can be viewed offline
 async function cacheLists() { if (isOffline()) return;
   const [o, r] = await Promise.all([db.from('sales').select('*, sale_items(*)').eq('status', 'open').eq('voided', false).order('created_at'),
     db.from('sales').select('*, sale_items(*)').eq('status', 'paid').order('paid_at', { ascending: false }).limit(150)]);
-  if (!o.error) lsSet('orders', { at: Date.now(), data: o.data }); if (!r.error) lsSet('rcpts', { at: Date.now(), data: r.data }); }
+  if (!o.error) lsSet('orders', { at: Date.now(), data: o.data }); if (!r.error) lsSet('rcpts', { at: Date.now(), data: r.data });
+  if (!syncing) fetchShift(); }   // C15: the shift, for the Shift screen offline (not while sending, so nothing is counted twice)
 let allItems = [], editId = null;
 const esc = t => String(t ?? '').replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
 async function loadItems() {
@@ -750,9 +823,12 @@ $('saveOrd').onclick = async () => { if (isOffline() || isQ(cur)) return offline
   if (r) { alert('Order saved as unpaid.'); $('clear').onclick(); pendCount(); } };
 // C8: reminder on the Sell screen when unpaid orders are waiting; tap opens Orders
 const setPend = n => { const b = $('pendBtn'); b.hidden = !n; b.textContent = `⏳ ${n} unpaid order${n === 1 ? '' : 's'} waiting. Tap to view Orders`; };
-const qOpen = () => queue.filter(q => q.sale.status === 'open').length;   // C13: unpaid orders saved offline, not sent yet
+const qOpen = () => queue.filter(q => q.sale && q.sale.status === 'open').length;   // C13: unpaid orders saved offline, not sent yet
+// C11/C15: a sent order that was paid or cancelled on this phone and is waiting to be sent
+const gone = id => queue.some(q => q.sale ? q.sale.pay_id == id : q.op.kind === 'cancel' && q.op.sale_id == id);
+const offOpen = () => { const c = lsGet('orders', null); return qOpen() + (c ? c.data.filter(s => !gone(s.id)).length : 0); };
 async function pendCount() {
-  if (isOffline()) { const c = lsGet('orders', null); return setPend(qOpen() + (c ? c.data.filter(s => !queue.some(q => q.sale.pay_id == s.id)).length : 0)); }
+  if (isOffline()) return setPend(offOpen());
   const r = await db.from('sales').select('id', { count: 'exact', head: true }).eq('status', 'open').eq('voided', false); if (!r.error) setPend(r.count + qOpen()); }
 $('pendBtn').onclick = () => $('tOrders').onclick();
 $('charge').onclick = async () => {
@@ -782,9 +858,9 @@ async function loadOrders() {
   if (r.error && !c) return alert(netErr(r.error) ? 'No saved copy of Orders on this phone yet. Open Orders once with internet first.' : r.error.message);
   if (!r.error) lsSet('orders', { at: Date.now(), data: r.data });
   // C11: orders paid offline are no longer unpaid. C13: unpaid orders saved offline (not sent yet) are listed first.
-  const qo = queue.filter(q => q.sale.status === 'open').map(q => ({ ...q.sale, id: 'q' + q.sale.client_id, waiting: true, sale_items: q.sale.lines }));
-  openOrders = qo.concat((r.error ? c.data : r.data).filter(s => !queue.some(q => q.sale.pay_id == s.id))); setPend(openOrders.length);
-  $('openList').innerHTML = (r.error ? `<div style="background:#fff4d6;padding:8px;border-radius:8px;margin-bottom:8px">Offline: showing the orders saved on this phone at ${new Date(c.at).toLocaleString()}. You can take new unpaid orders and pay orders (they are sent when you are back online); changing or cancelling an order that was already sent needs internet.</div>` : '') + (openOrders.length ? '<table>' + openOrders.map(s => `<tr><td>${esc(s.customer_name || (s.waiting ? 'New order' : 'Order #' + s.id))}${s.waiting ? '<br><small>⏳ not sent yet</small>' : ''}</td>
+  const qo = queue.filter(q => q.sale && q.sale.status === 'open').map(q => ({ ...q.sale, id: 'q' + q.sale.client_id, waiting: true, sale_items: q.sale.lines }));
+  openOrders = qo.concat((r.error ? c.data : r.data).filter(s => !gone(s.id))); setPend(openOrders.length);
+  $('openList').innerHTML = (r.error ? `<div style="background:#fff4d6;padding:8px;border-radius:8px;margin-bottom:8px">Offline: showing the orders saved on this phone at ${new Date(c.at).toLocaleString()}. You can take, change, pay and cancel orders; everything is sent automatically when you are back online.</div>` : '') + (openOrders.length ? '<table>' + openOrders.map(s => `<tr><td>${esc(s.customer_name || (s.waiting ? 'New order' : 'Order #' + s.id))}${s.waiting ? '<br><small>⏳ not sent yet</small>' : ''}</td>
     <td>${esc(s.dining_option)}</td><td>${lineText(s)}</td><td>${P(s.total)}</td><td>Ordered ${tm(s.created_at)}<br><small>waiting ${ago(s.created_at)}</small></td>
     <td style="white-space:nowrap"><button class="pri" data-o="${s.id}">Open / Pay</button> <button data-x="${s.id}">Cancel</button></td></tr>`).join('') + '</table>' : 'No unpaid orders.');
   const needNet = () => isOffline() && (alert('Cancelling an unpaid order needs internet.'), true);
@@ -793,7 +869,14 @@ async function loadOrders() {
     if (isQ(b.dataset.x)) {   // C13: not sent yet, so nothing was saved online or taken from stock: just remove it from this phone
       if (syncing) return alert('This order is being sent right now. Try again in a moment.');
       if (!confirm('Cancel this unpaid order?')) return;
-      queue = queue.filter(q => q.sale.client_id !== b.dataset.x.slice(1)); saveQueue(); netBadge(); return loadOrders(); }
+      queue = queue.filter(q => qk(q) !== b.dataset.x.slice(1)); saveQueue(); netBadge(); return loadOrders(); }
+    if (isOffline()) {   // C15: cancel a sent order offline: its stock comes back and it is marked cancelled when sent
+      const o = openOrders.find(s => s.id == b.dataset.x);
+      if (!ings.length) return alert('Not cancelled: the recipes are not stored on this phone yet, so the stock cannot be returned. Open the app once with internet first.');
+      if (!confirm('Cancel this unpaid order?')) return;
+      queueOp({ kind: 'cancel', sale_id: o.id, old: o.sale_items.map(l => ({ item_id: l.item_id, qty: +l.qty })), moves: moveRows(o.id, o.sale_items, [], 'order cancelled') },
+        `Order #${o.id} cancelled on this phone (no internet). It will be sent automatically when you are back online.`);
+      return loadOrders(); }
     if (needNet() || !confirm('Cancel this unpaid order?') || !(await invReady())) return;
     const o = openOrders.find(s => s.id == b.dataset.x); const se = await adjustStock(o.id, o.sale_items, [], 'order cancelled');
     if (se) return alert('Could not return the stock, so the order was NOT cancelled: ' + se.message);
@@ -1133,13 +1216,14 @@ async function loadReceipts() {
   if (r.error && !c && !queue.length) return alert(netErr(r.error) ? 'No saved copy of Receipts on this phone yet. Open Receipts once with internet first.' : r.error.message);
   if (!r.error) lsSet('rcpts', { at: Date.now(), data: r.data.slice(0, 150) });
   rOff = r.error ? (c ? c.at : 0) : null;
-  const waiting = queue.filter(q => q.sale.status !== 'open').map((q, k) => ({ ...q.sale, id: 'w' + k, status: 'paid', voided: false, waiting: true, sale_items: q.sale.lines })).reverse();
-  rcpts = waiting.concat(r.error ? (c ? c.data : []) : r.data);
+  const waiting = queue.filter(q => q.sale && q.sale.status !== 'open').map(q => ({ ...q.sale, id: 'w' + q.sale.client_id, status: 'paid', voided: false, waiting: true, sale_items: q.sale.lines })).reverse();
+  // C15: receipts refunded on this phone and not sent yet show as refunded
+  rcpts = waiting.concat(r.error ? (c ? c.data : []) : r.data).map(s => queue.some(q => q.op && q.op.kind === 'refund' && (q.op.sale_id ? q.op.sale_id == (s.waiting ? s.pay_id : s.id) : !s.pay_id && q.op.sale_cid === s.client_id)) ? { ...s, voided: true, refundWaiting: true } : s);
   if (!rSel || !rcpts.find(s => s.id == rSel)) rSel = rcpts[0] && rcpts[0].id; drawReceipts();
 }
 let rOff = null;
 function drawReceipts() {
-  let lastDay = '', html = rOff === null ? '' : `<div style="background:#fff4d6;padding:8px;border-radius:8px;margin-bottom:6px">Offline: ${rOff ? 'showing the receipts saved on this phone at ' + new Date(rOff).toLocaleString() : 'no saved receipts on this phone yet'}. Refunds need internet.</div>`;
+  let lastDay = '', html = rOff === null ? '' : `<div style="background:#fff4d6;padding:8px;border-radius:8px;margin-bottom:6px">Offline: ${rOff ? 'showing the receipts saved on this phone at ' + new Date(rOff).toLocaleString() : 'no saved receipts on this phone yet'}. Refunds made now are sent automatically when you are back online.</div>`;
   rcpts.forEach(s => { const d = new Date(s.paid_at).toLocaleDateString(undefined, { weekday: 'long', year: 'numeric', month: 'long', day: 'numeric' });
     if (d !== lastDay) { html += `<div style="color:#8b5e3c;padding:10px 4px;font-weight:600">${d}</div>`; lastDay = d; }
     html += `<div class="line" data-rc="${s.id}" style="cursor:pointer;padding:10px 6px;border-bottom:1px solid #eee;${s.id == rSel ? 'background:#f4f1ec;' : ''}${s.voided ? 'opacity:.45;' : ''}"><span><b>${P(s.total)}</b><br><small>${tm(s.paid_at)} · ${esc(payLabel(s.payment_type))}${s.voided ? ' · refunded' : ''}</small></span><small>${s.waiting ? '⏳ not sent yet' : '#' + s.id}</small></div>`; });
@@ -1151,44 +1235,83 @@ function drawReceipts() {
     <div class="row"><span>Payment</span><span>${esc(payLabel(s.payment_type))}</span></div>
     ${s.payment_type === 'cash' ? `<div class="row"><span>Cash</span><span>${P(s.cash_received)}</span></div><div class="row"><span>Change</span><span>${P(s.change_given)}</span></div>` : s.payment_ref ? `<div class="row"><span>Reference No.</span><span>${esc(s.payment_ref)}</span></div>` : ''}<hr>
     <div class="row"><small>Ordered ${new Date(s.created_at).toLocaleString()}</small><small>${s.waiting ? (s.pay_id ? 'Order #' + s.pay_id : 'Number given when sent') : '#' + s.id}</small></div><div class="row"><small>Paid ${new Date(s.paid_at).toLocaleString()}</small></div>
-    ${s.waiting ? '<p style="background:#fff4d6;padding:8px;border-radius:8px">⏳ Made offline and saved on this phone. It is sent automatically when you are back online.</p>' : s.voided ? '<p><b>Refunded</b></p>' : '<button id="rcRefund" style="width:100%;margin-top:8px">Refund</button>'}`;
+    ${s.waiting ? '<p style="background:#fff4d6;padding:8px;border-radius:8px">⏳ Made offline and saved on this phone. It is sent automatically when you are back online.</p>' : ''}${s.voided ? `<p><b>Refunded</b>${s.refundWaiting ? ' <small>(⏳ not sent yet)</small>' : ''}</p>` : '<button id="rcRefund" style="width:100%;margin-top:8px">Refund</button>'}`;
   $('rcptBody').innerHTML = `<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:12px"><div style="max-height:75vh;overflow:auto">${html || 'No receipts yet.'}</div><div class="card" style="border:1px solid #ddd;align-self:start">${detail}</div></div>`;
   $('rcptBody').querySelectorAll('[data-rc]').forEach(x => x.onclick = () => { rSel = x.dataset.rc; drawReceipts(); });
-  if ($('rcRefund')) $('rcRefund').onclick = async () => { if (isOffline()) return alert('Refunds need internet.'); if (!confirm('Refund this receipt?')) return;
-    const r = await db.from('sales').update({ voided: true }).eq('id', s.id); if (r.error) return alert(r.error.message); loadReceipts(); };
+  if ($('rcRefund')) $('rcRefund').onclick = async () => { if (!confirm('Refund this receipt?')) return;
+    // C15: offline (or a sale not sent yet): the refund waits on this phone and is sent after the sale
+    const later = () => { queueOp(s.waiting && !s.pay_id ? { kind: 'refund', sale_cid: s.client_id } : { kind: 'refund', sale_id: s.waiting ? s.pay_id : s.id },
+      'Refund saved on this phone. It will be sent automatically when you are back online.'); loadReceipts(); };
+    if (isOffline() || s.waiting) return later();
+    const r = await db.from('sales').update({ voided: true }).eq('id', s.id); if (r.error) return netErr(r.error) ? later() : alert(r.error.message); loadReceipts(); };
 }
-async function loadShift() {
+// C15: the shift online, also kept on this phone (key shiftC) for the Shift screen offline
+async function fetchShift() {
   const [o, h] = await Promise.all([db.from('shifts').select('*').is('closed_at', null).order('id', { ascending: false }).limit(1),
     db.from('shifts').select('*').not('closed_at', 'is', null).order('id', { ascending: false }).limit(30)]);
-  const e = o.error || h.error; if (e) return alert(e.message);
-  const sh = o.data[0], hist = '<h3>Past shifts</h3><div style="overflow-x:auto"><table><tr><th>#</th><th>Opened</th><th>Closed</th><th>Expected</th><th>Counted</th><th>Difference</th></tr>' +
-    h.data.map(x => `<tr><td>${x.id}</td><td>${new Date(x.opened_at).toLocaleString()}</td><td>${new Date(x.closed_at).toLocaleString()}</td><td>${P(x.expected_cash)}</td><td>${P(x.counted_cash)}</td><td>${P(x.counted_cash - x.expected_cash)}</td></tr>`).join('') + '</table></div>';
+  const e = o.error || h.error; if (e) return { error: e };
+  const sh = o.data[0]; let sales = [], moves = [];
+  if (sh) { const [sl, mv] = await Promise.all([db.from('sales').select('*').eq('status', 'paid').gte('paid_at', sh.opened_at), db.from('cash_moves').select('*').eq('shift_id', sh.id).order('id')]);
+    const e2 = sl.error || mv.error; if (e2) return { error: e2 }; sales = sl.data; moves = mv.data; }
+  const d = { sh, sales, moves, hist: h.data }; lsSet('shiftC', { at: Date.now(), ...d }); lsSet('shiftOpen', !!sh); return d;
+}
+// Offline: the saved copy plus what was done on this phone since (shift opened/closed, cash in/out, sales, refunds)
+function offShift(c) {
+  let sh = c.sh, sales = c.sales.slice(), moves = c.moves.slice();
+  const mine = o => sh && (o.shift_id ? o.shift_id == sh.id : o.shift_cid === sh.cid);
+  queue.forEach(({ op: o, sale: s }) => {
+    if (o && o.kind === 'shiftOpen') { sh = { id: null, cid: o.client_id, opened_at: o.at, starting_cash: o.starting_cash }; sales = []; moves = []; }
+    else if (o && o.kind === 'shiftClose' && mine(o)) sh = null;
+    else if (o && o.kind === 'cash' && mine(o)) moves.push({ kind: o.dir, amount: o.amount, note: o.note, created_at: o.at });
+    else if (s && s.status !== 'open' && sh && new Date(s.paid_at) >= new Date(sh.opened_at)) sales.push({ ...s, id: s.pay_id || null, voided: false });
+  });
+  const refs = queue.filter(q => q.op && q.op.kind === 'refund').map(q => q.op);
+  sales = sales.map(x => refs.some(o => o.sale_id ? o.sale_id == x.id : o.sale_cid === x.client_id) ? { ...x, voided: true } : x);
+  return { sh, sales, moves, hist: c.hist, off: c.at };
+}
+async function loadShift() {
+  let d = isOffline() ? { error: { message: 'offline' } } : await fetchShift();
+  if (d.error && !netErr(d.error)) return alert(d.error.message);
+  if (d.error) { const c = lsGet('shiftC', null); if (!c) return alert('No saved copy of the shift on this phone yet. Open Shift once with internet first.'); d = offShift(c); }
+  const offNote = d.off ? `<div style="background:#fff4d6;padding:8px;border-radius:8px;margin-bottom:8px">Offline: showing the shift saved on this phone at ${new Date(d.off).toLocaleString()}, plus what was done on this phone since. Changes are sent automatically when you are back online.</div>` : '';
+  const sh = d.sh, sl = { data: d.sales }, mv = { data: d.moves }, hist = '<h3>Past shifts</h3><div style="overflow-x:auto"><table><tr><th>#</th><th>Opened</th><th>Closed</th><th>Expected</th><th>Counted</th><th>Difference</th></tr>' +
+    d.hist.map(x => `<tr><td>${x.id}</td><td>${new Date(x.opened_at).toLocaleString()}</td><td>${new Date(x.closed_at).toLocaleString()}</td><td>${P(x.expected_cash)}</td><td>${P(x.counted_cash)}</td><td>${P(x.counted_cash - x.expected_cash)}</td></tr>`).join('') + '</table></div>';
+  const ref = () => sh.id ? { shift_id: sh.id } : { shift_cid: sh.cid };   // a shift opened offline is found by its tag when sent
   if (!sh) {
-    $('shiftBody').innerHTML = '<h3 style="margin-top:0">No shift is open</h3><div class="tabs"><input id="sStart" type="number" min="0" step="any" placeholder="Starting cash (₱)"><button class="pri" id="sOpen">Open shift</button></div>' + hist;
-    $('sOpen').onclick = async () => { const r = await db.from('shifts').insert({ starting_cash: num($('sStart').value) }); if (r.error) return alert(r.error.message); loadShift(); }; return;
+    $('shiftBody').innerHTML = offNote + '<h3 style="margin-top:0">No shift is open</h3><div class="tabs"><input id="sStart" type="number" min="0" step="any" placeholder="Starting cash (₱)"><button class="pri" id="sOpen">Open shift</button></div>' + hist;
+    $('sOpen').onclick = async () => { const op = { kind: 'shiftOpen', client_id: newId(), at: new Date().toISOString(), starting_cash: num($('sStart').value) };
+      const later = () => { queueOp(op, 'Shift opened on this phone (no internet). It will be sent automatically when you are back online.'); lsSet('shiftOpen', true); loadShift(); };
+      if (isOffline()) return later();
+      const r = await db.from('shifts').insert({ starting_cash: op.starting_cash, client_id: op.client_id }); if (r.error) return netErr(r.error) ? later() : alert(r.error.message); loadShift(); }; return;
   }
-  const [sl, mv] = await Promise.all([db.from('sales').select('*').eq('status', 'paid').gte('paid_at', sh.opened_at), db.from('cash_moves').select('*').eq('shift_id', sh.id).order('id')]);
-  const e2 = sl.error || mv.error; if (e2) return alert(e2.message);
   const ok = sl.data.filter(s => !s.voided), rf = sl.data.filter(s => s.voided), sum = (a, f) => a.reduce((t, x) => t + +f(x), 0), cash = s => s.payment_type === 'cash' ? s.total : 0,
     pin = sum(mv.data.filter(m => m.kind === 'in'), m => m.amount), pout = sum(mv.data.filter(m => m.kind === 'out'), m => m.amount),
     cashPay = sum(sl.data, cash), cashRef = sum(rf, cash), expected = +sh.starting_cash + cashPay - cashRef + pin - pout;
   const row = (a, v, b) => `<div class="row"${b ? ' style="font-weight:700"' : ''}><span>${a}</span><span>${P(v)}</span></div>`;
-  $('shiftBody').innerHTML = `<h3 style="margin-top:0">Shift #${sh.id}</h3><small>Opened ${new Date(sh.opened_at).toLocaleString()}</small>
+  $('shiftBody').innerHTML = offNote + `<h3 style="margin-top:0">Shift ${sh.id ? '#' + sh.id : '(opened offline, not sent yet)'}</h3><small>Opened ${new Date(sh.opened_at).toLocaleString()}</small>
    <h4>Cash drawer</h4>${row('Starting cash', sh.starting_cash)}${row('Cash payments', cashPay)}${row('Cash refunds', cashRef)}${row('Paid in', pin)}${row('Paid out', pout)}${row('Expected cash amount', expected, 1)}
    <h4>Sales summary</h4>${row('Gross sales', sum(sl.data, s => s.subtotal))}${row('Refunds', sum(rf, s => s.subtotal))}${row('Discounts', sum(ok, s => s.discount))}${row('Net sales', sum(ok, s => s.total), 1)}${row('Cash', sum(ok, cash))}${row('GCash', sum(ok, s => s.payment_type === 'gcash' ? s.total : 0))}${row('Bank Transfer', sum(ok, s => s.payment_type === 'bank' ? s.total : 0))}
    <h4>Cash management</h4><div class="tabs"><select id="cmKind"><option value="in">Paid in</option><option value="out">Paid out</option></select><input id="cmAmt" type="number" min="0" step="any" placeholder="Amount" style="width:110px"><input id="cmNote" placeholder="Note, e.g. bought ice" style="flex:1"><button id="cmAdd">Add</button></div>
    ${mv.data.map(m => `<div class="row"><span>${m.kind === 'in' ? 'Paid in' : 'Paid out'} · ${esc(m.note || '')}<br><small>${new Date(m.created_at).toLocaleString()}</small></span><span>${m.kind === 'out' ? '-' : ''}${P(m.amount)}</span></div>`).join('')}
    <h4>Close shift</h4><div class="tabs"><input id="sCount" type="number" min="0" step="any" placeholder="Cash counted in drawer (₱)"><button class="pri" id="sClose">Close shift</button></div>` + hist;
   $('cmAdd').onclick = async () => { const a = num($('cmAmt').value); if (!(a > 0)) return alert('Enter an amount.');
-    const r = await db.from('cash_moves').insert({ shift_id: sh.id, kind: $('cmKind').value, amount: a, note: $('cmNote').value.trim() || null }); if (r.error) return alert(r.error.message); loadShift(); };
+    const op = { kind: 'cash', client_id: newId(), at: new Date().toISOString(), ...ref(), dir: $('cmKind').value, amount: a, note: $('cmNote').value.trim() || null };
+    const later = () => { queueOp(op); loadShift(); };   // C15: offline, saved on this phone
+    if (isOffline() || !sh.id) return later();
+    const r = await db.from('cash_moves').insert({ client_id: op.client_id, shift_id: sh.id, kind: op.dir, amount: a, note: op.note }); if (r.error) return netErr(r.error) ? later() : alert(r.error.message); loadShift(); };
   $('sClose').onclick = async () => { if ($('sCount').value === '') return alert('Enter the cash you counted.'); const c = num($('sCount').value);
-    // C8: every order must be paid or cancelled before the shift can close
-    const o = await db.from('sales').select('id', { count: 'exact', head: true }).eq('status', 'open').eq('voided', false);
-    if (o.error) return alert('Could not check unpaid orders: ' + o.error.message);
-    setPend(o.count);
-    if (o.count) return alert(`You still have ${o.count} unpaid order${o.count === 1 ? '' : 's'}. Pay or cancel ${o.count === 1 ? 'it' : 'them'} in ☰ → Orders before closing the shift.`);
+    // C8: every order must be paid or cancelled before the shift can close (C15: offline, counted from this phone's copy)
+    let n;
+    if (isOffline()) n = offOpen();
+    else { const o = await db.from('sales').select('id', { count: 'exact', head: true }).eq('status', 'open').eq('voided', false);
+      if (o.error && !netErr(o.error)) return alert('Could not check unpaid orders: ' + o.error.message); n = o.error ? offOpen() : o.count + qOpen(); }
+    setPend(n);
+    if (n) return alert(`You still have ${n} unpaid order${n === 1 ? '' : 's'}. Pay or cancel ${n === 1 ? 'it' : 'them'} in ☰ → Orders before closing the shift.`);
     if (!confirm(`Expected ${P(expected)}, counted ${P(c)} (${c - expected >= 0 ? 'over' : 'short'} by ${P(Math.abs(c - expected))}). Close this shift?`)) return;
-    const r = await db.from('shifts').update({ closed_at: new Date().toISOString(), expected_cash: expected, counted_cash: c }).eq('id', sh.id); if (r.error) return alert(r.error.message); loadShift(); };
+    const op = { kind: 'shiftClose', client_id: newId(), at: new Date().toISOString(), ...ref(), expected, counted: c };
+    const later = () => { queueOp(op, 'Shift closed on this phone (no internet). It will be sent automatically when you are back online.'); lsSet('shiftOpen', false); loadShift(); };
+    if (isOffline() || !sh.id) return later();
+    const r = await db.from('shifts').update({ closed_at: op.at, expected_cash: expected, counted_cash: c }).eq('id', sh.id); if (r.error) return netErr(r.error) ? later() : alert(r.error.message); loadShift(); };
 }
 let discounts = [], discSel = null;
 async function loadDiscounts() {
@@ -1545,19 +1668,30 @@ function xOpen(e) {
     const row = { expense_date: $('e_date').value, name: $('e_name').value.trim(), category: $('e_cat').value, amount: parseFloat($('e_amt').value), payment_method: $('e_pay').value,
       vendor: $('e_vendor').value.trim() || null, reference_no: $('e_ref').value.trim() || null, notes: $('e_notes').value.trim() || null };
     if (!row.expense_date || !row.name || !(row.amount > 0)) return alert('Please enter the date, a name, and an amount.');
+    // C15: a new expense without internet waits on this phone (editing a saved one needs internet)
+    if (!expEdit) row.client_id = newId();
+    const later = () => { queueOp({ kind: 'expense', client_id: row.client_id, row }, 'Expense saved on this phone (no internet). It will be sent automatically when you are back online.'); $('xForm').innerHTML = ''; loadExp(); };
+    if (isOffline()) return expEdit ? alert('Editing a saved expense needs internet.') : later();
     const r = expEdit ? await db.from('expenses').update(row).eq('id', expEdit) : await db.from('expenses').insert(row);
-    if (r.error) return alert(r.error.message); $('xForm').innerHTML = ''; loadExp();
+    if (r.error) return !expEdit && netErr(r.error) ? later() : alert(r.error.message); $('xForm').innerHTML = ''; loadExp();
   };
   $('e_name').focus();
 }
 async function loadExp() {
+  // C15: expenses saved on this phone and not sent yet are listed first; offline, only those are shown
+  const wx = queue.filter(q => q.op && q.op.kind === 'expense'), wHtml = wx.length ? '<h4 style="margin:8px 0">⏳ Saved on this phone, not sent yet</h4><table>' + wx.map(q => { const e = q.op.row;
+    return `<tr><td>${e.expense_date}</td><td>${esc(e.name)}</td><td>${esc(e.category)}</td><td>${esc(e.payment_method)}</td><td>${P(e.amount)}</td><td><button data-xw="${q.op.client_id}">Remove</button></td></tr>`; }).join('') + '</table>' : '';
+  const wire = () => $('xList').querySelectorAll('[data-xw]').forEach(b => b.onclick = () => { if (syncing) return alert('It is being sent right now. Try again in a moment.');
+    if (!confirm('Remove this expense? It was not sent yet.')) return; queue = queue.filter(q => qk(q) !== b.dataset.xw); saveQueue(); netBadge(); loadExp(); });
+  if (isOffline()) { $('xSum').innerHTML = `<span>Waiting to be sent (${wx.length})</span><span>${P(wx.reduce((t, q) => t + +q.op.row.amount, 0))}</span>`;
+    $('xList').innerHTML = '<div style="background:#fff4d6;padding:8px;border-radius:8px;margin-bottom:8px">Offline: you can add expenses; they are sent automatically when you are back online. The full list needs internet.</div>' + wHtml; return wire(); }
   let q = db.from('expenses').select('*').gte('expense_date', $('xFrom').value).lte('expense_date', $('xTo').value).order('expense_date', { ascending: false }).order('id', { ascending: false });
   if ($('xCat').value) q = q.eq('category', $('xCat').value); if ($('xPay').value) q = q.eq('payment_method', $('xPay').value);
   const r = await q; if (r.error) return alert(r.error.message); const rows = r.data;
   $('xSum').innerHTML = `<span>Total expenses (${rows.length})</span><span>${P(rows.reduce((t, e) => t + +e.amount, 0))}</span>`;
-  $('xList').innerHTML = rows.length ? '<table><tr><th>Date</th><th>Expense</th><th>Category</th><th>Paid by</th><th>Amount</th><th></th></tr>' + rows.map(e =>
+  $('xList').innerHTML = wHtml + (rows.length ? '<table><tr><th>Date</th><th>Expense</th><th>Category</th><th>Paid by</th><th>Amount</th><th></th></tr>' + rows.map(e =>
     `<tr><td>${e.expense_date}</td><td>${esc(e.name)}<br><small>${esc([e.vendor, e.reference_no && '#' + e.reference_no, e.notes].filter(Boolean).join(' · '))}</small></td><td>${esc(e.category)}</td><td>${esc(e.payment_method)}</td><td>${P(e.amount)}</td>
-    <td style="white-space:nowrap"><button data-xe="${e.id}">Edit</button> <button data-xd="${e.id}">Delete</button></td></tr>`).join('') + '</table>' : 'No expenses in this range.';
+    <td style="white-space:nowrap"><button data-xe="${e.id}">Edit</button> <button data-xd="${e.id}">Delete</button></td></tr>`).join('') + '</table>' : 'No expenses in this range.'); wire();
   $('xList').querySelectorAll('[data-xe]').forEach(b => b.onclick = () => xOpen(rows.find(e => e.id == b.dataset.xe)));
   $('xList').querySelectorAll('[data-xd]').forEach(b => b.onclick = async () => { if (!confirm('Delete this expense?')) return;
     const r = await db.from('expenses').delete().eq('id', b.dataset.xd); if (r.error) return alert(r.error.message); loadExp(); });
